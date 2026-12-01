@@ -5,21 +5,34 @@ import argparse
 from dataclasses import dataclass
 import json
 import logging
-import math
 import os
-import shutil
 import sqlite3
 import subprocess
-import sys
 import tempfile
 from typing import Any, Optional
 
 from data.lib.db import open_sqlite_db
-from data.lib.validation import can_create_file
+from data.lib.validation import (
+    can_create_file,
+    can_read_file,
+    resolve_cli_tool,
+    verify_cli_tools,
+)
 
-PAHOLE = shutil.which("pahole") or "/usr/bin/pahole"
-BPFTOOL = shutil.which("bpftool") or "/usr/sbin/bpftool"
-READELF = shutil.which("readelf") or "/usr/bin/readelf"
+PAHOLE = resolve_cli_tool("PAHOLE_BIN", ("pahole",), "/usr/bin/pahole")
+BPFTOOL = resolve_cli_tool("BPFTOOL_BIN", ("bpftool",), "/usr/sbin/bpftool")
+READELF = resolve_cli_tool(
+    "READELF_BIN", ("readelf", "llvm-readelf"), "/usr/bin/readelf"
+)
+
+_MODIFIER_KINDS = frozenset(
+    ("TYPEDEF", "CONST", "VOLATILE", "RESTRICT", "TYPE_TAG")
+)
+_COMPOSITE_KINDS = frozenset(("ARRAY", "STRUCT", "UNION"))
+_SQL_INSERT_BATCH_SIZE = 50000
+_INSERT_TYPES_SQL = (
+    "INSERT INTO types VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+)
 
 
 @dataclass(frozen=True)
@@ -55,52 +68,95 @@ class BtfExpandContext:
         )
 
 
-def eprint(*args: Any, **kwargs: Any) -> None:
-    """Prints output to stderr."""
-    print(*args, file=sys.stderr, **kwargs)
+def _align_bits_to_byte(bits: int) -> int:
+    """Rounds a bit offset up to the nearest 8-bit byte boundary."""
+    return ((bits + 7) // 8) * 8
 
 
-def has_btf_section(filename: str) -> bool:
+def _read_elf_sections(
+    filename: str, readelf_bin: Optional[str] = None
+) -> str:
+    """Returns decoded `readelf -S` section header output for `filename`."""
+    readelf_path = readelf_bin or READELF
+    return subprocess.check_output([readelf_path, "-S", filename]).decode(
+        "utf-8"
+    )
+
+
+def has_btf_section(
+    filename: str, readelf_bin: Optional[str] = None
+) -> bool:
     """Checks if the ELF binary contains an embedded .BTF section."""
-    result = subprocess.check_output([READELF, "-S", filename]).decode("utf-8")
-    return ".BTF" in result
+    return ".BTF" in _read_elf_sections(filename, readelf_bin=readelf_bin)
 
 
-def vmlinux(filename: str) -> str:
-    """Validates that the file is an ELF64 binary with BTF or debug data."""
+def inspect_vmlinux(
+    filename: str, readelf_bin: Optional[str] = None
+) -> tuple[str, bool]:
+    """Validates an ELF64 vmlinux binary and reports embedded .BTF presence.
+
+    Args:
+        filename: Path to the kernel ELF binary.
+        readelf_bin: Optional path to `readelf` or `llvm-readelf`.
+
+    Returns:
+        Tuple of `(normalized_vmlinux_path, has_embedded_btf)`.
+
+    Raises:
+        ValueError: If the file is unreadable, not ELF64, or lacks BTF/DWARF.
+    """
+    can_read_file(filename)
     base_dir, file_name = os.path.split(filename)
     if not base_dir:
         base_dir = os.getcwd()
 
-    if (not os.path.isfile(filename)) or (not os.access(filename, os.R_OK)):
-        logging.critical("Not a file or can't read the file: %s", filename)
-        raise ValueError(f"Unreadable vmlinux path: {filename}")
-
-    result = subprocess.check_output([READELF, "-h", filename])
-    if "ELF64" not in result.decode("utf-8"):
+    readelf_path = readelf_bin or READELF
+    header_out = subprocess.check_output([readelf_path, "-h", filename])
+    if "ELF64" not in header_out.decode("utf-8"):
         logging.critical("Ooops! Not an ELF64 file: %s", filename)
         raise ValueError(f"Not an ELF64 file: {filename}")
 
-    result = subprocess.check_output([READELF, "-S", filename]).decode("utf-8")
-    if ".BTF" not in result and "debug" not in result:
+    sections_out = _read_elf_sections(filename, readelf_bin=readelf_path)
+    has_btf = ".BTF" in sections_out
+    if not has_btf and "debug" not in sections_out:
         logging.critical(
             "The binary provided isn't compiled with BTF or debug data: %s",
             filename,
         )
         raise ValueError(f"Missing BTF/debug sections in: {filename}")
 
-    return os.path.join(base_dir, file_name)
+    return os.path.join(base_dir, file_name), has_btf
 
 
-def dump_btf_json(vmlinux_path: str) -> dict[str, Any]:
+def vmlinux(filename: str, readelf_bin: Optional[str] = None) -> str:
+    """Validates that the file is an ELF64 binary with BTF or debug data."""
+    validated_path, _ = inspect_vmlinux(filename, readelf_bin=readelf_bin)
+    return validated_path
+
+
+def dump_btf_json(
+    vmlinux_path: str,
+    *,
+    bpftool_bin: Optional[str] = None,
+    pahole_bin: Optional[str] = None,
+    readelf_bin: Optional[str] = None,
+    has_btf: Optional[bool] = None,
+) -> dict[str, Any]:
     """Dumps BTF data from vmlinux as JSON via bpftool or Pahole."""
-    if has_btf_section(vmlinux_path):
+    bpftool_path = bpftool_bin or BPFTOOL
+    pahole_path = pahole_bin or PAHOLE
+    embedded_btf = (
+        has_btf_section(vmlinux_path, readelf_bin=readelf_bin)
+        if has_btf is None
+        else has_btf
+    )
+    if embedded_btf:
         logging.info(
             "Embedded .BTF section found in %s; extracting via bpftool.",
             vmlinux_path,
         )
         raw_json_data = subprocess.check_output(
-            [BPFTOOL, "btf", "dump", "--json", "file", vmlinux_path]
+            [bpftool_path, "btf", "dump", "--json", "file", vmlinux_path]
         )
     else:
         logging.info(
@@ -111,7 +167,11 @@ def dump_btf_json(vmlinux_path: str) -> dict[str, Any]:
             logging.info("TMP file created: %s", tmp.name)
 
             subprocess.run(
-                [PAHOLE, f"--btf_encode_detached={tmp.name}", vmlinux_path],
+                [
+                    pahole_path,
+                    f"--btf_encode_detached={tmp.name}",
+                    vmlinux_path,
+                ],
                 check=True,
             )
 
@@ -124,7 +184,7 @@ def dump_btf_json(vmlinux_path: str) -> dict[str, Any]:
 
             logging.info("Data size in TMP file: %d", os.path.getsize(tmp.name))
             raw_json_data = subprocess.check_output(
-                [BPFTOOL, "btf", "dump", "--json", "file", tmp.name]
+                [bpftool_path, "btf", "dump", "--json", "file", tmp.name]
             )
 
     if not raw_json_data:
@@ -151,16 +211,16 @@ def unwrap_modifiers(
 
     Assigns typedef names to inline anonymous structs/enums.
     """
-    modifiers = ("TYPEDEF", "CONST", "VOLATILE", "RESTRICT", "TYPE_TAG")
-    while btf_type.get("kind") in modifiers:
+    while btf_type.get("kind") in _MODIFIER_KINDS:
+        type_id = btf_type.get("type_id", 0)
         if (btf_type["kind"] == "TYPEDEF") and (
-            types.get(btf_type.get("type_id", 0), {}).get("name") == "(anon)"
+            types.get(type_id, {}).get("name") == "(anon)"
         ):
             name = btf_type["name"]
-            btf_type = types[btf_type["type_id"]]
+            btf_type = types[type_id]
             btf_type["name"] = name
-        elif "type_id" in btf_type and btf_type["type_id"] != 0:
-            btf_type = types[btf_type["type_id"]]
+        elif type_id != 0 and "type_id" in btf_type:
+            btf_type = types[type_id]
         else:
             break
     return btf_type
@@ -291,36 +351,100 @@ def resolve_pointer_target(
     return (pname + " *") if not pname.endswith(")") else pname
 
 
+def _expand_leaf_array(
+    elem_type: dict[str, Any],
+    nr_elems: int,
+    obj: dict[str, Any],
+    ctx: BtfExpandContext,
+) -> list[dict[str, Any]]:
+    """Fast-path expansion for fixed-size arrays of leaf BTF types."""
+    object_bits_offset = obj["bits_offset"] + ctx.bits_offset
+    template = process_pointer_or_scalar_type(
+        elem_type, obj, ctx.child(bits_offset=object_bits_offset)
+    )[0]
+    kind = template["kind"]
+    out_type = template["type"]
+    nr_bits = template["nr_bits"]
+    is_flex = template["is_flex"]
+    base_name = f"{ctx.prefix}{obj['name']}"
+
+    records: list[dict[str, Any]] = []
+    cur_offset = object_bits_offset
+    for index in range(nr_elems):
+        cur_end = cur_offset + nr_bits
+        records.append({
+            "struct_name": ctx.struct_name,
+            "struct_size": ctx.struct_size,
+            "parent_type": ctx.parent_type,
+            "kind": kind,
+            "type": out_type,
+            "name": f"{base_name}[{index}]",
+            "bits_offset": cur_offset,
+            "nr_bits": nr_bits,
+            "bits_end": cur_end,
+            "is_flex": is_flex,
+        })
+        cur_offset = _align_bits_to_byte(cur_end)
+    return records
+
+
+def _adjust_array_element_offsets(
+    deeper_types: list[dict[str, Any]],
+    object_bits_offset: int,
+    obj_bits_offset: int,
+) -> int:
+    """Adjusts bit offsets for one composite array element; returns next bit."""
+    if not deeper_types:
+        return 0
+    if len(deeper_types) == 1:
+        elem = deeper_types[0]
+        elem["bits_offset"] = object_bits_offset
+        elem["bits_end"] -= obj_bits_offset
+        return _align_bits_to_byte(elem["bits_end"])
+
+    sorted_deepest = sorted(
+        deeper_types, key=lambda x: x["bits_end"], reverse=True
+    )
+    cur_offset = object_bits_offset
+    for element in reversed(sorted_deepest):
+        element["bits_offset"] = cur_offset
+        element["bits_end"] -= obj_bits_offset
+        cur_offset = element["bits_end"]
+    return _align_bits_to_byte(sorted_deepest[0]["bits_end"])
+
+
 def process_array_type(
     btf_type: dict[str, Any],
     obj: dict[str, Any],
     ctx: BtfExpandContext,
 ) -> list[dict[str, Any]]:
     """Processes fixed-size array members by recursively unrolling indices."""
+    nr_elems = btf_type["nr_elems"]
+    if nr_elems <= 0:
+        return []
+
+    elem_type_id = btf_type["type_id"]
+    elem_type = unwrap_modifiers(ctx.types[elem_type_id], ctx.types)
+    if elem_type["kind"] not in _COMPOSITE_KINDS:
+        return _expand_leaf_array(elem_type, nr_elems, obj, ctx)
+
     shallow_types: list[dict[str, Any]] = []
-    object_bits_offset = obj["bits_offset"] + ctx.bits_offset
+    obj_bits_offset = obj["bits_offset"]
+    base_obj_name = obj["name"]
+    object_bits_offset = obj_bits_offset + ctx.bits_offset
 
-    for index in range(btf_type["nr_elems"]):
+    for index in range(nr_elems):
         expanded_object = obj.copy()
-        expanded_object["type_id"] = btf_type["type_id"]
-        expanded_object["name"] += f"[{index}]"
+        expanded_object["type_id"] = elem_type_id
+        expanded_object["name"] = f"{base_obj_name}[{index}]"
 
-        elem_ctx = ctx.child(bits_offset=object_bits_offset)
-        deeper_types = _expand_member(elem_ctx, expanded_object)
-
-        sorted_deepest = sorted(
-            deeper_types, key=lambda x: x["bits_end"], reverse=True
+        deeper_types = _expand_member(
+            ctx.child(bits_offset=object_bits_offset), expanded_object
         )
-
-        for element in reversed(sorted_deepest):
-            element["bits_offset"] = object_bits_offset
-            element["bits_end"] -= obj["bits_offset"]
-            object_bits_offset = element["bits_end"]
-
-        object_bits_offset = 8 * math.ceil(
-            (sorted_deepest[0]["bits_end"] if sorted_deepest else 0) / 8
+        object_bits_offset = _adjust_array_element_offsets(
+            deeper_types, object_bits_offset, obj_bits_offset
         )
-        shallow_types += deeper_types
+        shallow_types.extend(deeper_types)
 
     return shallow_types
 
@@ -332,40 +456,35 @@ def process_struct_or_union_type(
 ) -> list[dict[str, Any]]:
     """Processes struct or union members, including bitfield offsets."""
     shallow_types: list[dict[str, Any]] = []
-    members = list(enumerate(btf_type.get("members", [])))
-    bitfield_id = -1
+    raw_members = btf_type.get("members", [])
+    is_union = btf_type["kind"] == "UNION"
+    parent_name = btf_type.get("name", "(anon)")
+    base_bits_offset = ctx.bits_offset + obj["bits_offset"]
+    struct_prefix = f"{ctx.prefix}{obj['name']}."
+    bitfield_offset = 0
 
-    for idx, member in members:
-        if btf_type["kind"] == "UNION":
-            new_prefix = f"{ctx.prefix}/*{idx}:{obj['name']}*/"
-        else:
-            new_prefix = f"{ctx.prefix}{obj['name']}."
+    for idx, member in enumerate(raw_members):
+        new_prefix = (
+            f"{ctx.prefix}/*{idx}:{obj['name']}*/"
+            if is_union
+            else struct_prefix
+        )
 
         if "bitfield_size" in member:
-            if any(
-                (mem_id == idx - 1) and ("bitfield_size" not in mem)
-                for mem_id, mem in members
-            ):
-                bitfield_id = idx
-            elif idx == 0:
-                bitfield_id = 0
-
-            member["bits_offset"] = [
-                mem["bits_offset"]
-                for mem_id, mem in members
-                if mem_id == bitfield_id
-            ][0]
+            if idx == 0 or "bitfield_size" not in raw_members[idx - 1]:
+                bitfield_offset = member["bits_offset"]
+            member["bits_offset"] = bitfield_offset
 
             suffix = f":{member['bitfield_size']}"
             if suffix not in member["name"]:
                 member["name"] = member["name"] + suffix
 
         member_ctx = ctx.child(
-            parent_type=btf_type.get("name", "(anon)"),
+            parent_type=parent_name,
             prefix=new_prefix,
-            bits_offset=ctx.bits_offset + obj["bits_offset"],
+            bits_offset=base_bits_offset,
         )
-        shallow_types += _expand_member(member_ctx, member)
+        shallow_types.extend(_expand_member(member_ctx, member))
 
     return shallow_types
 
@@ -395,12 +514,8 @@ def process_pointer_or_scalar_type(
             parent_type=btf_type.get("name", "(anon)"),
             bits_offset=0,
         )
-        sorted_deepest = sorted(
-            _expand_member(flex_ctx, expanded_object),
-            key=lambda x: x["bits_end"],
-            reverse=True,
-        )
-        nr_bits = sorted_deepest[0]["bits_end"] if sorted_deepest else 0
+        deeper = _expand_member(flex_ctx, expanded_object)
+        nr_bits = max((x["bits_end"] for x in deeper), default=0)
         elem_kind = unwrap_modifiers(ctx.types[btf_type["type_id"]], ctx.types)[
             "kind"
         ]
@@ -464,7 +579,7 @@ def get_shallow(
 def create_types_table(
     json_data: dict[str, Any], con: sqlite3.Connection
 ) -> int:
-    """Creates SQLite 'types' table schema and populates extracted fields."""
+    """Creates SQLite 'types' table schema and streams extracted fields."""
     con.execute("DROP TABLE IF EXISTS types;")
 
     con.execute("""CREATE TABLE types (
@@ -481,30 +596,49 @@ def create_types_table(
                 );""")
     logging.info("Types table created in DB.")
 
-    data: list[dict[str, Any]] = []
     types = {btf_type["id"]: btf_type for btf_type in json_data["types"]}
+    batch: list[tuple[Any, ...]] = []
+    total_rows = 0
 
     for btf_type in json_data["types"]:
-        if btf_type["kind"] == "STRUCT":
-            sname = btf_type.get("name", "(anon)")
-            ssize = btf_type.get("size", 0)
-            for member in btf_type.get("members", []):
-                data += get_shallow(types, sname, ssize, member, sname)
+        if btf_type["kind"] != "STRUCT":
+            continue
+        sname = btf_type.get("name", "(anon)")
+        ssize = btf_type.get("size", 0)
+        for member in btf_type.get("members", []):
+            rows = get_shallow(types, sname, ssize, member, sname)
+            batch.extend(
+                (
+                    r["struct_name"],
+                    r["struct_size"],
+                    r["parent_type"],
+                    r["kind"],
+                    r["type"],
+                    r["name"],
+                    r["bits_offset"],
+                    r["nr_bits"],
+                    r["bits_end"],
+                    r["is_flex"],
+                )
+                for r in rows
+            )
+            if len(batch) >= _SQL_INSERT_BATCH_SIZE:
+                con.executemany(_INSERT_TYPES_SQL, batch)
+                total_rows += len(batch)
+                batch.clear()
 
-    if not data:
+    if batch:
+        con.executemany(_INSERT_TYPES_SQL, batch)
+        total_rows += len(batch)
+        batch.clear()
+
+    if total_rows == 0:
         logging.critical(
             "Looks SUS no vars structures found in the whole JSON BTF dump!"
         )
         raise ValueError("No struct members found in BTF JSON data.")
 
-    con.executemany(
-        """INSERT INTO types
-            VALUES(:struct_name, :struct_size, :parent_type, :kind, :type,
-            :name, :bits_offset, :nr_bits, :bits_end, :is_flex)""",
-        data,
-    )
-
-    return len(data)
+    return total_rows
 
 
 def create_sql_db(db_file: str, json_data: dict[str, Any]) -> None:
@@ -517,49 +651,24 @@ def create_sql_db(db_file: str, json_data: dict[str, Any]) -> None:
         print(f"BTF data saved into Sqlite DB. Number of lines: {res}")
 
 
-def check_tools(require_pahole: bool = True) -> None:
-    """Verifies that Bpftool, Readelf, and Pahole CLI utilities exist."""
-    tools = [
-        ("Bpftool", BPFTOOL, ["--version"], "bpftool"),
-        ("Readelf", READELF, ["-v"], "binutils"),
+def check_tools(
+    require_pahole: bool = True,
+    *,
+    bpftool_bin: Optional[str] = None,
+    readelf_bin: Optional[str] = None,
+    pahole_bin: Optional[str] = None,
+) -> None:
+    """Verifies that bpftool, readelf, and (optionally) pahole are runnable."""
+    commands = [
+        [bpftool_bin or BPFTOOL, "--version"],
+        [readelf_bin or READELF, "--version"],
     ]
     if require_pahole:
-        tools.insert(0, ("Pahole", PAHOLE, ["--version"], "dwarves"))
-
-    for name, path, flag, pkg in tools:
-        if not path or not os.path.exists(path):
-            logging.critical(
-                "Tool '%s' not found at '%s'! "
-                "Please install it (e.g. 'sudo apt install %s').",
-                name,
-                path,
-                pkg,
-            )
-            raise FileNotFoundError(
-                f"Required binary '{name}' not found at {path}"
-            )
-
-        try:
-            subprocess.run(
-                [path] + flag,
-                check=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.STDOUT,
-            )
-            logging.info("%s found: %s", name, path)
-        except (subprocess.CalledProcessError, OSError) as exc:
-            logging.critical(
-                "Tool '%s' at '%s' failed execution check: %s",
-                name,
-                path,
-                exc,
-            )
-            raise ValueError(
-                f"Tool '{name}' failed execution check: {exc}"
-            ) from exc
+        commands.insert(0, [pahole_bin or PAHOLE, "--version"])
+    verify_cli_tools(commands)
 
 
-def main() -> None:
+def main(argv: Optional[list[str]] = None) -> None:
     """CLI entry point for extracting BTF field data from vmlinux to SQLite."""
     logging.basicConfig(level=logging.INFO, format="%(levelname)s:%(message)s")
 
@@ -567,7 +676,6 @@ def main() -> None:
     parser.add_argument(
         "vmlinux",
         help="Kernel binary (vmlinux) with BTF or debug data (DWARF).",
-        type=vmlinux,
         nargs=1,
     )
     parser.add_argument(
@@ -584,11 +692,41 @@ def main() -> None:
         type=can_create_file,
         default=None,
     )
-    args = parser.parse_args()
+    parser.add_argument(
+        "--readelf",
+        help="Path to readelf or llvm-readelf binary.",
+        default=None,
+    )
+    parser.add_argument(
+        "--bpftool",
+        help="Path to bpftool binary.",
+        default=None,
+    )
+    parser.add_argument(
+        "--pahole",
+        help="Path to pahole binary.",
+        default=None,
+    )
+    args = parser.parse_args(argv)
 
-    check_tools(require_pahole=not has_btf_section(args.vmlinux[0]))
+    vmlinux_path, has_btf = inspect_vmlinux(
+        args.vmlinux[0], readelf_bin=args.readelf
+    )
 
-    json_data = dump_btf_json(args.vmlinux[0])
+    check_tools(
+        require_pahole=not has_btf,
+        bpftool_bin=args.bpftool,
+        readelf_bin=args.readelf,
+        pahole_bin=args.pahole,
+    )
+
+    json_data = dump_btf_json(
+        vmlinux_path,
+        bpftool_bin=args.bpftool,
+        pahole_bin=args.pahole,
+        readelf_bin=args.readelf,
+        has_btf=has_btf,
+    )
 
     if args.json_file:
         with open(args.json_file, "w", encoding="utf-8") as json_out:

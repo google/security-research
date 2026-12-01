@@ -501,13 +501,108 @@ class TestExtractBTF(unittest.TestCase):
 
     def test_check_tools(self):
         """Test check_tools helper function to verify system binaries."""
+        required_bins = (
+            extract_btf.PAHOLE,
+            extract_btf.BPFTOOL,
+            extract_btf.READELF,
+        )
+        if not all(os.path.exists(path) for path in required_bins):
+            self.skipTest(
+                "System binaries (pahole, bpftool, readelf) not all installed."
+            )
         try:
             extract_btf.check_tools()
-        except subprocess.CalledProcessError:
+        except (subprocess.CalledProcessError, OSError):
             self.fail(
                 "check_tools() failed unexpectedly; "
-                "system tools (pahole, bpftool, readelf) should be installed."
+                "system tools (pahole, bpftool, readelf) should be runnable."
             )
+
+    def test_check_tools_uses_double_dash_version_and_overrides(self):
+        """Test check_tools delegates --version checks with custom paths."""
+        with patch("data.lib.validation.subprocess.run") as mock_run:
+            extract_btf.check_tools(
+                require_pahole=False,
+                bpftool_bin="/custom/bpftool",
+                readelf_bin="/custom/llvm-readelf",
+            )
+            called_cmds = [call.args[0] for call in mock_run.call_args_list]
+            self.assertEqual(
+                called_cmds,
+                [
+                    ["/custom/bpftool", "--version"],
+                    ["/custom/llvm-readelf", "--version"],
+                ],
+            )
+
+    def test_main_cli_tool_overrides(self):
+        """Test CLI --readelf/--bpftool flags and single readelf -S pass."""
+        sample_btf_json = (
+            b'{"types": ['
+            b'{"id": 1, "kind": "INT", "name": "int", "nr_bits": 32, '
+            b'"size": 4},'
+            b'{"id": 2, "kind": "STRUCT", "name": "s", "size": 4, '
+            b'"members": [{"name": "x", "type_id": 1, "bits_offset": 0}]}'
+            b"]}"
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fake_vmlinux = os.path.join(tmpdir, "vmlinux")
+            db_path = os.path.join(tmpdir, "out.db")
+            with open(fake_vmlinux, "wb") as fh:
+                fh.write(b"\x7fELF")
+
+            def fake_check_output(cmd):
+                if cmd[1] == "-h":
+                    return b"ELF64"
+                if cmd[1] == "-S":
+                    return b"Section Headers: [17] .BTF PROGBITS"
+                return sample_btf_json
+
+            with patch.object(
+                extract_btf.subprocess,
+                "check_output",
+                side_effect=fake_check_output,
+            ) as mock_out, patch(
+                "data.lib.validation.subprocess.run"
+            ) as mock_run:
+                extract_btf.main([
+                    fake_vmlinux,
+                    "--db_file",
+                    db_path,
+                    "--readelf",
+                    "/custom/llvm-readelf",
+                    "--bpftool",
+                    "/custom/bpftool",
+                ])
+
+            out_cmds = [call.args[0] for call in mock_out.call_args_list]
+            self.assertEqual(
+                out_cmds,
+                [
+                    ["/custom/llvm-readelf", "-h", fake_vmlinux],
+                    ["/custom/llvm-readelf", "-S", fake_vmlinux],
+                    [
+                        "/custom/bpftool",
+                        "btf",
+                        "dump",
+                        "--json",
+                        "file",
+                        fake_vmlinux,
+                    ],
+                ],
+            )
+            run_cmds = [call.args[0] for call in mock_run.call_args_list]
+            self.assertEqual(
+                run_cmds,
+                [
+                    ["/custom/bpftool", "--version"],
+                    ["/custom/llvm-readelf", "--version"],
+                ],
+            )
+            conn = sqlite3.connect(db_path)
+            count = conn.execute("SELECT COUNT(*) FROM types").fetchone()[0]
+            conn.close()
+            self.assertEqual(count, 1)
 
     def test_empty_btf_raises_error(self):
         """Test create_types_table raises ValueError without struct types."""

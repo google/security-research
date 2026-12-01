@@ -12,6 +12,7 @@ from data.lib.validation import (
     can_read_dir,
     can_read_file,
     join_continuation_lines,
+    resolve_cli_tool,
     verify_cli_tools,
 )
 
@@ -46,6 +47,45 @@ class TestValidationHelpers(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             can_create_file("/nonexistent_directory_xyz_987/output.db")
+
+    def test_resolve_cli_tool_env_path_and_default(self):
+        """Verifies resolve_cli_tool checks env var, PATH order, and default."""
+        with patch.dict(
+            os.environ, {"MY_TOOL_BIN": "/opt/custom/tool"}, clear=False
+        ):
+            self.assertEqual(
+                resolve_cli_tool(
+                    "MY_TOOL_BIN", ("readelf", "llvm-readelf"), "/usr/bin/tool"
+                ),
+                "/opt/custom/tool",
+            )
+
+        def fake_which(name):
+            return "/usr/bin/llvm-readelf" if name == "llvm-readelf" else None
+
+        with patch.dict(os.environ, {}, clear=True), patch(
+            "data.lib.validation.shutil.which", side_effect=fake_which
+        ):
+            self.assertEqual(
+                resolve_cli_tool(
+                    "MY_TOOL_BIN",
+                    ("readelf", "llvm-readelf"),
+                    "/usr/bin/readelf",
+                ),
+                "/usr/bin/llvm-readelf",
+            )
+
+        with patch.dict(os.environ, {}, clear=True), patch(
+            "data.lib.validation.shutil.which", return_value=None
+        ):
+            self.assertEqual(
+                resolve_cli_tool(
+                    "MY_TOOL_BIN",
+                    ("readelf", "llvm-readelf"),
+                    "/usr/bin/readelf",
+                ),
+                "/usr/bin/readelf",
+            )
 
     @patch("subprocess.run")
     def test_verify_cli_tools_success_and_failure(self, mock_run):

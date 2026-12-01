@@ -3,6 +3,7 @@
 from collections.abc import Iterable, Sequence
 import logging
 import os
+import shutil
 import subprocess
 
 
@@ -65,6 +66,29 @@ def can_create_file(filename: str) -> str:
         base_dir,
     )
     raise ValueError(f"Cannot create file '{file_name}' in '{base_dir}'")
+
+
+def resolve_cli_tool(
+    env_var: str, candidates: Sequence[str], default: str
+) -> str:
+    """Resolves an external CLI binary path from env, PATH, or default.
+
+    Args:
+        env_var: Environment variable name checked first for an explicit path.
+        candidates: Ordered executable names searched via `shutil.which`.
+        default: Fallback path used when neither env nor PATH resolves.
+
+    Returns:
+        The resolved executable path string.
+    """
+    env_val = os.environ.get(env_var)
+    if env_val:
+        return env_val
+    for name in candidates:
+        found = shutil.which(name)
+        if found:
+            return found
+    return default
 
 
 def verify_cli_tools(tool_commands: Sequence[Sequence[str]]) -> None:
