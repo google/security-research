@@ -353,6 +353,54 @@ class TestLibMetadata(BaseToolsTestCase):
         self.assertTrue(kwargs["all_syscalls"])
         self.assertTrue(kwargs["is_function_entry"])
 
+    def test_infer_repo_dir(self):
+        """Verify infer_repo_dir resolution order and KERNEL_SRC_DIR."""
+        explicit = os.path.join(self.tmp_dir, "explicit_src")
+        ws_dir = os.path.join(self.tmp_dir, "ws")
+        hyphen_src = os.path.join(ws_dir, "linux_v9.99.1")
+        under_src = os.path.join(ws_dir, "linux_v9.99.2-100.1.0.0")
+        env_src = os.path.join(self.tmp_dir, "custom_kernel")
+        for path in (explicit, hyphen_src, under_src, env_src):
+            os.makedirs(path, exist_ok=True)
+
+        self.assertEqual(metadata.infer_repo_dir(None, explicit), explicit)
+        self.assertIsNone(
+            metadata.infer_repo_dir(None, os.path.join(self.tmp_dir, "missing"))
+        )
+
+        with patch.dict(
+            os.environ,
+            {"WORKSPACE_DIR": ws_dir, "KERNEL_SRC_DIR": env_src},
+            clear=False,
+        ):
+            self.assertEqual(
+                metadata.infer_repo_dir("/tmp/kernel_dashboard-9.99.1.db"),
+                hyphen_src,
+            )
+            self.assertEqual(
+                metadata.infer_repo_dir(
+                    "/tmp/kernel_dashboard_v9.99.2-100.1.0.0.db"
+                ),
+                under_src,
+            )
+            self.assertEqual(
+                metadata.infer_repo_dir("/tmp/kernel_dashboard_v9.99.3.db"),
+                env_src,
+            )
+            self.assertEqual(
+                metadata.infer_repo_dir("/tmp/custom_unversioned.db"),
+                env_src,
+            )
+
+        with patch.dict(
+            os.environ,
+            {"WORKSPACE_DIR": ws_dir, "KERNEL_SRC_DIR": ""},
+            clear=False,
+        ):
+            self.assertIsNone(
+                metadata.infer_repo_dir("/tmp/kernel_dashboard_v9.99.3.db")
+            )
+
 
 class TestLibPrivilege(BaseToolsTestCase):
     """Unit tests for tools.lib.privilege."""

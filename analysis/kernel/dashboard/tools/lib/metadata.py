@@ -210,7 +210,7 @@ def get_kconfig_metadata(
 
 
 _DB_VERSION_RE = re.compile(
-    r"(?:kernel_dashboard-|codeql_data-|run_)v?"
+    r"(?:kernel_dashboard[-_]|codeql_data[-_]|run_)v?"
     r"([0-9]+\.[0-9]+[^\s/]*?)(?:\.db|/|$)"
 )
 
@@ -218,35 +218,30 @@ _DB_VERSION_RE = re.compile(
 def infer_repo_dir(
     db_path: Optional[str], repo_dir: Optional[str] = None
 ) -> Optional[str]:
-    """Resolve kernel source checkout dir from --repo-dir or WORKSPACE_DIR."""
+    """Resolve kernel source dir from --repo-dir, WORKSPACE_DIR, or env."""
     if repo_dir:
         return repo_dir if os.path.isdir(repo_dir) else None
-    if not db_path:
-        return None
-    m = _DB_VERSION_RE.search(db_path)
-    if not m:
-        return None
-    ver = m.group(1)
-    repo_root = os.path.abspath(
-        os.path.join(os.path.dirname(__file__), "..", "..")
-    )
-    ws_candidates = [
-        os.environ.get("WORKSPACE_DIR", ""),
-        os.path.expanduser("~/kernel_codeql_workspace"),
-        os.path.join(repo_root, "kernel_codeql_workspace"),
-    ]
-    for ws in ws_candidates:
-        if not ws:
-            continue
-        candidate = os.path.join(ws, f"linux_v{ver}")
-        if os.path.isdir(candidate):
-            return candidate
-    for ws in ws_candidates:
-        if not ws:
-            continue
-        prod_candidate = os.path.join(ws, "prodkernel")
-        if os.path.isdir(prod_candidate):
-            return prod_candidate
+    if db_path:
+        m = _DB_VERSION_RE.search(db_path)
+        if m:
+            ver = m.group(1)
+            repo_root = os.path.abspath(
+                os.path.join(os.path.dirname(__file__), "..", "..")
+            )
+            ws_candidates = [
+                os.environ.get("WORKSPACE_DIR", ""),
+                os.path.expanduser("~/kernel_codeql_workspace"),
+                os.path.join(repo_root, "kernel_codeql_workspace"),
+            ]
+            for ws in ws_candidates:
+                if not ws:
+                    continue
+                candidate = os.path.join(ws, f"linux_v{ver}")
+                if os.path.isdir(candidate):
+                    return candidate
+    env_src = os.environ.get("KERNEL_SRC_DIR", "")
+    if env_src and os.path.isdir(env_src):
+        return env_src
     return None
 
 

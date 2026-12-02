@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import csv
 from dataclasses import dataclass
+import importlib
 import io
 from pathlib import Path
 import re
@@ -24,6 +25,14 @@ import tempfile
 from typing import Any, Dict, List, Optional, Tuple
 
 import pytest
+
+try:
+    from data.btf_data import extract_btf
+except ImportError:
+    _REPO_ROOT = str(Path(__file__).resolve().parent.parent)
+    if _REPO_ROOT not in sys.path:
+        sys.path.insert(0, _REPO_ROOT)
+    extract_btf = importlib.import_module("data.btf_data.extract_btf")
 
 
 @dataclass
@@ -292,12 +301,23 @@ def _resolve_vmlinux_path(
     return None
 
 
+def _extract_btf_sizes_from_vmlinux(vmlinux_path: Path) -> Dict[str, int]:
+    """Extract distinct (struct_name, size) from vmlinux via extract_btf."""
+    resolved_path, has_btf = extract_btf.inspect_vmlinux(str(vmlinux_path))
+    extract_btf.check_tools(require_pahole=not has_btf)
+    json_data = extract_btf.dump_btf_json(resolved_path, has_btf=has_btf)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_btf_db = Path(tmpdir) / "btf.db"
+        extract_btf.create_sql_db(str(tmp_btf_db), json_data)
+        return _load_sizes_from_btf_sqlite(tmp_btf_db)
+
+
 @pytest.fixture(scope="session")
 def btf_ground_truth(
     codeql_db: Path,  # pylint: disable=redefined-outer-name
     request: pytest.FixtureRequest,
 ) -> Tuple[Optional[Dict[str, int]], str]:
-    """Load ground-truth struct sizes from BTF SQLite DB or extract_btf.py."""
+    """Load ground-truth struct sizes from BTF SQLite DB or extract_btf."""
     btf_db_opt = request.config.getoption("--btf-db")
     vmlinux_opt = request.config.getoption("--vmlinux")
 
@@ -330,38 +350,18 @@ def btf_ground_truth(
                 pass
 
     vmlinux_path = _resolve_vmlinux_path(codeql_db, vmlinux_opt, ver)
-    extract_btf_script = (
-        Path(__file__).resolve().parent.parent
-        / "data"
-        / "btf_data"
-        / "extract_btf.py"
-    )
-    if vmlinux_path and extract_btf_script.exists():
+    if vmlinux_path:
         try:
-            with tempfile.TemporaryDirectory() as tmpdir:
-                tmp_btf_db = Path(tmpdir) / "btf.db"
-                print(
-                    f"[*] Extracting BTF SQLite DB via "
-                    f"{extract_btf_script.name} from {vmlinux_path.name}..."
+            print(
+                f"[*] Extracting BTF SQLite DB via extract_btf from "
+                f"{vmlinux_path.name}..."
+            )
+            btf_sizes = _extract_btf_sizes_from_vmlinux(vmlinux_path)
+            if btf_sizes:
+                return (
+                    btf_sizes,
+                    f"extract_btf.py SQLite DB ({vmlinux_path.name})",
                 )
-                subprocess.run(
-                    [
-                        sys.executable,
-                        str(extract_btf_script),
-                        str(vmlinux_path),
-                        "--db_file",
-                        str(tmp_btf_db),
-                    ],
-                    check=True,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-                btf_sizes = _load_sizes_from_btf_sqlite(tmp_btf_db)
-                if btf_sizes:
-                    return (
-                        btf_sizes,
-                        f"extract_btf.py SQLite DB ({vmlinux_path.name})",
-                    )
         except (
             subprocess.SubprocessError,
             sqlite3.Error,
@@ -369,7 +369,7 @@ def btf_ground_truth(
             ValueError,
         ) as exc:
             print(
-                f"[!] Warning: extract_btf.py failed on {vmlinux_path}: {exc}",
+                f"[!] Warning: extract_btf failed on {vmlinux_path}: {exc}",
                 file=sys.stderr,
             )
 

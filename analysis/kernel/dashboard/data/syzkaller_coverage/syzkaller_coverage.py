@@ -24,7 +24,9 @@ from urllib.request import urlopen
 from lxml import etree
 
 from data.lib.db import open_sqlite_db
-from data.lib.validation import can_create_file
+from data.lib.validation import can_create_file, resolve_cli_tool
+
+GIT = resolve_cli_tool("GIT_BIN", ("git",), "/usr/bin/git")
 
 _ETREE_HTML_PARSER = getattr(etree, "HTMLParser")
 _ETREE_PARSE = getattr(etree, "parse")
@@ -465,7 +467,7 @@ def ensure_commit_in_repo(repo_dir: str, commit: str) -> str:
         sha = (
             subprocess.check_output(
                 [
-                    "git",
+                    GIT,
                     "-C",
                     repo_dir,
                     "rev-parse",
@@ -481,7 +483,7 @@ def ensure_commit_in_repo(repo_dir: str, commit: str) -> str:
     except subprocess.CalledProcessError as exc:
         is_shallow = (
             subprocess.check_output(
-                ["git", "-C", repo_dir, "rev-parse", "--is-shallow-repository"]
+                [GIT, "-C", repo_dir, "rev-parse", "--is-shallow-repository"]
             )
             .decode("utf-8")
             .strip()
@@ -495,11 +497,11 @@ def ensure_commit_in_repo(repo_dir: str, commit: str) -> str:
                 repo_dir,
             )
             subprocess.run(
-                ["git", "-C", repo_dir, "fetch", "--unshallow"], check=True
+                [GIT, "-C", repo_dir, "fetch", "--unshallow"], check=True
             )
             sha = (
                 subprocess.check_output([
-                    "git",
+                    GIT,
                     "-C",
                     repo_dir,
                     "rev-parse",
@@ -652,7 +654,7 @@ def remap_coverage_data(
     target_commit: str = "HEAD",
 ) -> tuple[list, list]:
     """Remaps file paths and covered lines from cov_commit to target_commit."""
-    if not repo_dir or not os.path.isdir(os.path.join(repo_dir, ".git")):
+    if not repo_dir or not os.path.exists(os.path.join(repo_dir, ".git")):
         raise ValueError(
             f"Valid Git repository (--repo_dir) is required: {repo_dir}"
         )
@@ -677,7 +679,7 @@ def remap_coverage_data(
     )
     file_changes = parse_git_diff_u0(
         subprocess.check_output(
-            ["git", "-C", repo_dir, "diff", "-U0", "-M", cov_sha, target_sha]
+            [GIT, "-C", repo_dir, "diff", "-U0", "-M", cov_sha, target_sha]
         ).decode("utf-8", errors="replace")
     )
     if not file_changes:

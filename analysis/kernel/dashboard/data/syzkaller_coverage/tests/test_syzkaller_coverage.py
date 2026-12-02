@@ -4,10 +4,12 @@
 import gzip
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 from data.syzkaller_coverage import syzkaller_coverage as sk
 
@@ -167,7 +169,7 @@ class TestSyzkallerCoverage(unittest.TestCase):
                 os.remove(db_path)
 
     def test_extract_cov_commit(self):
-        """Test auto-detection of coverage commit hash from files and headers."""
+        """Tests auto-detection of coverage commit hashes."""
         # 1. From filename pattern
         commit = sk.extract_cov_commit(
             ["/path/to/ci-upstream-kasan-gce-7d0a66e4.html"], {}
@@ -236,8 +238,107 @@ class TestSyzkallerCoverage(unittest.TestCase):
         self.assertIsNone(sk.remap_line(hunks, 100))
         self.assertEqual(sk.remap_line(hunks, 102), 101)
 
+    def test_ensure_commit_in_repo_mocked(self):
+        """Tests ensure_commit_in_repo direct, shallow, and missing paths."""
+        with mock.patch.object(
+            subprocess, "check_output", return_value=b"aaaa1111\n"
+        ) as mock_out:
+            self.assertEqual(
+                sk.ensure_commit_in_repo("/repo", "v6.18"), "aaaa1111"
+            )
+            self.assertEqual(mock_out.call_args[0][0][0], sk.GIT)
+
+        # Shallow repository triggers fetch --unshallow and retries rev-parse.
+        shallow_calls = [
+            subprocess.CalledProcessError(128, [sk.GIT, "rev-parse"]),
+            b"true\n",
+            b"bbbb2222\n",
+        ]
+        with (
+            mock.patch.object(
+                subprocess, "check_output", side_effect=shallow_calls
+            ),
+            mock.patch.object(subprocess, "run") as mock_run,
+        ):
+            self.assertEqual(
+                sk.ensure_commit_in_repo("/repo", "v6.12"), "bbbb2222"
+            )
+            mock_run.assert_called_once_with(
+                [sk.GIT, "-C", "/repo", "fetch", "--unshallow"], check=True
+            )
+
+        # Non-shallow repository raises ValueError on missing commit.
+        missing_calls = [
+            subprocess.CalledProcessError(128, [sk.GIT, "rev-parse"]),
+            b"false\n",
+        ]
+        with mock.patch.object(
+            subprocess, "check_output", side_effect=missing_calls
+        ):
+            with self.assertRaises(ValueError):
+                sk.ensure_commit_in_repo("/repo", "deadbeef")
+
+    def test_remap_coverage_data_mocked(self):
+        """Tests remap_coverage_data without requiring a host git binary."""
+        with tempfile.TemporaryDirectory() as repo_dir:
+            os.makedirs(os.path.join(repo_dir, ".git"))
+            all_path = [
+                (0, "fs/open.c"),
+                (1, "net/socket.c"),
+                (2, "fs/obsolete.c"),
+            ]
+            all_cov = [(0, 4, 0), (1, 2, 0), (2, 1, 0)]
+
+            # Same-SHA fast path skips git diff completely.
+            with mock.patch.object(
+                subprocess,
+                "check_output",
+                side_effect=[b"1111aaaa\n", b"1111aaaa\n"],
+            ) as mock_out:
+                same_path, same_cov = sk.remap_coverage_data(
+                    all_path, all_cov, repo_dir, "v6.18", "HEAD"
+                )
+                self.assertEqual(same_path, all_path)
+                self.assertEqual(same_cov, all_cov)
+                self.assertEqual(mock_out.call_count, 2)
+
+            diff_output = (
+                "diff --git a/fs/open.c b/fs/open.c\n"
+                "--- a/fs/open.c\n"
+                "+++ b/fs/open.c\n"
+                "@@ -0,0 +1,2 @@\n"
+                "+hdr1\n"
+                "+hdr2\n"
+                "diff --git a/fs/obsolete.c b/fs/obsolete.c\n"
+                "--- a/fs/obsolete.c\n"
+                "+++ /dev/null\n"
+                "@@ -1,2 +0,0 @@\n"
+                "-obs1\n"
+                "-obs2\n"
+            ).encode("utf-8")
+
+            with mock.patch.object(
+                subprocess,
+                "check_output",
+                side_effect=[b"1111aaaa\n", b"2222bbbb\n", diff_output],
+            ) as mock_out:
+                new_path, new_cov = sk.remap_coverage_data(
+                    all_path, all_cov, repo_dir, "v6.18", "HEAD"
+                )
+                self.assertEqual(mock_out.call_args[0][0][0], sk.GIT)
+
+            path_by_id = dict(new_path)
+            self.assertEqual(
+                set(path_by_id.values()), {"fs/open.c", "net/socket.c"}
+            )
+            mapped = {(path_by_id[fid], ln, pid) for fid, ln, pid in new_cov}
+            self.assertEqual(
+                mapped, {("fs/open.c", 6, 0), ("net/socket.c", 2, 0)}
+            )
+
+    @unittest.skipUnless(shutil.which("git"), "git binary not available")
     def test_remap_coverage_data_end_to_end(self):
-        """End-to-end test of remap_coverage_data against a temporary Git repo."""
+        """End-to-end test of remap_coverage_data against a temp Git repo."""
         with tempfile.TemporaryDirectory() as repo_dir:
             subprocess.run(
                 ["git", "init"],
