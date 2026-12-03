@@ -1,0 +1,68 @@
+{
+  "_comment": "Recorded from reference ground-truth databases (codeql_data-6.1.db and allocs.db) on kernel 6.1.111.",
+  "function_locations": {
+    "rows": 152385
+  },
+  "configs": {
+    "rows": 11130
+  },
+  "ops_targets": {
+    "rows": 57520
+  },
+  "async_edges": {
+    "rows": 3480
+  },
+  "allocs": {
+    "rows": 4479,
+    "dynamic_ratio": 0.395,
+    "objectsize_btf_match_pct": 99.8
+  },
+  "kmalloc_calls": {
+    "rows": 2561,
+    "flexible_rows": 417
+  },
+  "structs": {
+    "struct_locations": 16629,
+    "struct_fields": 114650
+  },
+  "field_access": {
+    "rows": 780404,
+    "exec_rows": 8032,
+    "read_rows": 640032,
+    "write_rows": 132340
+  },
+  "macro_locations": {
+    "rows": 102604
+  },
+  "macroinvocation_locations": {
+    "rows": 456649
+  },
+  "syscall_node": {
+    "rows": 5770829,
+    "distinct_syscalls": 418,
+    "mean_reach": 13800
+  },
+  "entry_node": {
+    "rows": 5219521,
+    "distinct_entries": 487,
+    "mean_reach": 10687
+  },
+  "conditions": {
+    "rows": 7478,
+    "capable_rows": 2158,
+    "ns_capable_rows": 1056,
+    "sysctl_rows": 2064,
+    "module_param_rows": 2200,
+    "guarded_span_rows": 487,
+    "genl_gate_rows": 99
+  },
+  "conditions_node": {
+    "rows": 27791381,
+    "distinct_conditions": 2236,
+    "distinct_functions": 29345
+  },
+  "all_calls": {
+    "edges": 1324697,
+    "locations": 846076
+  }
+}
