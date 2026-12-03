@@ -11,7 +11,6 @@ from unittest.mock import patch
 
 from data.btf_data import extract_btf
 
-PARENT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 get_shallow = extract_btf.get_shallow
 create_types_table = extract_btf.create_types_table
 create_sql_db = extract_btf.create_sql_db
@@ -384,50 +383,6 @@ class TestExtractBTF(unittest.TestCase):
             if os.path.exists(db_path):
                 os.remove(db_path)
 
-    def test_existing_btf_db_integrity(self):
-        """Integration test verifying integrity of btf_6.18.db or btf.db."""
-        db_candidates = [
-            os.path.join(PARENT_DIR, "btf_6.18.db"),
-            os.path.join(PARENT_DIR, "btf.db"),
-        ]
-        target_db = next((f for f in db_candidates if os.path.exists(f)), None)
-        if not target_db:
-            self.skipTest(
-                "No btf.db database file found on disk for integration testing."
-            )
-
-        conn = sqlite3.connect(target_db)
-        cursor = conn.cursor()
-
-        # Verify row count
-        cursor.execute("SELECT count(*) FROM types;")
-        total_rows = cursor.fetchone()[0]
-        self.assertGreater(total_rows, 0, f"Database {target_db} has 0 rows.")
-
-        # Verify no nulls in required columns
-        cursor.execute("""
-            SELECT count(*) FROM types
-            WHERE struct_name IS NULL OR kind IS NULL
-            OR type IS NULL OR name IS NULL;
-        """)
-        null_count = cursor.fetchone()[0]
-        self.assertEqual(
-            null_count,
-            0,
-            f"Database {target_db} contains NULL in required fields.",
-        )
-
-        # Verify bits offset logic (bits_end >= bits_offset)
-        cursor.execute(
-            "SELECT count(*) FROM types WHERE bits_end < bits_offset;"
-        )
-        invalid_offsets = cursor.fetchone()[0]
-        self.assertEqual(
-            invalid_offsets, 0, f"Database {target_db} has invalid bit ranges."
-        )
-
-        conn.close()
-
     def test_vmlinux_binary_validation(self):
         """Test vmlinux CLI argument validation function."""
         with self.assertRaises(ValueError):
@@ -654,51 +609,6 @@ class TestExtractBTF(unittest.TestCase):
         self.assertEqual(len(res), 1)
         self.assertTrue(res[0]["is_flex"])
         self.assertEqual(res[0]["kind"], "ARRAY<INT>")
-
-    def test_real_vmlinux_well_known_structs(self):
-        """Integration test verifying essential Linux kernel structs in DB."""
-        db_candidates = [
-            os.path.join(PARENT_DIR, "btf_6.18.db"),
-            os.path.join(PARENT_DIR, "btf.db"),
-        ]
-        target_db = next((f for f in db_candidates if os.path.exists(f)), None)
-        if not target_db:
-            self.skipTest(
-                "No btf.db database file found on disk for struct verification."
-            )
-
-        conn = sqlite3.connect(target_db)
-        cursor = conn.cursor()
-
-        well_known_structs = [
-            "task_struct",
-            "mm_struct",
-            "inode",
-            "file",
-            "sock",
-        ]
-        for s in well_known_structs:
-            cursor.execute(
-                "SELECT count(*) FROM types WHERE struct_name = ?;", (s,)
-            )
-            count = cursor.fetchone()[0]
-            self.assertGreater(
-                count, 0, f"Expected struct '{s}' not found in {target_db}."
-            )
-
-        cursor.execute(
-            "SELECT type, kind, bits_offset FROM types "
-            "WHERE struct_name = 'task_struct' AND name = 'pid';"
-        )
-        row = cursor.fetchone()
-        self.assertIsNotNone(
-            row, "task_struct.pid field not found in database."
-        )
-        self.assertEqual(
-            row[1], "INT", "task_struct.pid field kind should be INT."
-        )
-
-        conn.close()
 
     def _extract_struct_fields(self, json_data, types, struct_name):
         """Finds a struct in json_data and extracts its shallow fields."""

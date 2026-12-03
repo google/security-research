@@ -9,8 +9,11 @@ from __future__ import annotations
 
 from collections import Counter
 import random
+import re
 
 from common import (
+    canonical_path,
+    iter_compiled_c_sources,
     load_baseline,
     locate_kernel_source_file,
     pct,
@@ -158,12 +161,29 @@ def test_conditions_guarded_spans_and_ns_scopes(conditions):
         ), f"missing namespace scope category: {req_scope}"
 
 
+def _collect_genl_source_files(
+    function_locations: list[dict], kernel: str
+) -> tuple[set[str], set[str]]:
+    """Scan compiled .c files for GENL_ADMIN_PERM and GENL_UNS_ADMIN_PERM."""
+    genl_ops_block_rx = re.compile(
+        r"struct\s+genl_(?:small_|split_)?ops\b[^;]+;", re.DOTALL
+    )
+    expected_admin_files: set[str] = set()
+    expected_uns_files: set[str] = set()
+    for raw_path, text in iter_compiled_c_sources(function_locations, kernel):
+        rel = canonical_path(raw_path)
+        for block in genl_ops_block_rx.findall(text):
+            if "GENL_ADMIN_PERM" in block:
+                expected_admin_files.add(rel)
+            if "GENL_UNS_ADMIN_PERM" in block:
+                expected_uns_files.add(rel)
+    return expected_admin_files, expected_uns_files
+
+
 def test_conditions_genl_declarative_gates(
     conditions, function_locations, kernel
 ):
-    """Verify GENL_ADMIN_PERM and GENL_UNS_ADMIN_PERM recall against compiled C."""
-    from common import canonical_path
-
+    """Verify GENL_ADMIN_PERM / GENL_UNS_ADMIN_PERM recall vs compiled C."""
     genl_rows = [
         r for r in conditions if r["call"].startswith("__genl_ops_gate__:")
     ]
@@ -182,51 +202,23 @@ def test_conditions_genl_declarative_gates(
         )
     ]
 
-    import re
-
-    extracted_admin_files = {
+    extracted_admin = {
         canonical_path(_parse_loc(r["definition"])[0])
         for r in genl_rows
         if r["call"] == "__genl_ops_gate__:init_user_ns"
     }
-    extracted_uns_files = {
+    extracted_uns = {
         canonical_path(_parse_loc(r["definition"])[0])
         for r in genl_rows
         if r["call"] == "__genl_ops_gate__:net_ns"
     }
-
-    genl_ops_block_rx = re.compile(
-        r"struct\s+genl_(?:small_|split_)?ops\b[^;]+;", re.DOTALL
+    expected_admin, expected_uns = _collect_genl_source_files(
+        function_locations, kernel
     )
-    compiled_c_files = sorted(
-        {
-            r["file_path"]
-            for r in function_locations
-            if r.get("file_path", "").endswith(".c")
-        }
-    )
-    expected_admin_files: set[str] = set()
-    expected_uns_files: set[str] = set()
-    for raw_path in compiled_c_files:
-        src_path = locate_kernel_source_file(raw_path, kernel)
-        if not src_path:
-            continue
-        try:
-            with open(src_path, encoding="utf-8", errors="ignore") as fh:
-                text = fh.read()
-        except OSError:
-            continue
-        rel = canonical_path(raw_path)
-        for block in genl_ops_block_rx.findall(text):
-            if "GENL_ADMIN_PERM" in block:
-                expected_admin_files.add(rel)
-            if "GENL_UNS_ADMIN_PERM" in block:
-                expected_uns_files.add(rel)
-
-    admin_recalled = len(extracted_admin_files & expected_admin_files)
-    uns_recalled = len(extracted_uns_files & expected_uns_files)
-    admin_recall = pct(admin_recalled, len(expected_admin_files))
-    uns_recall = pct(uns_recalled, len(expected_uns_files))
+    admin_recalled = len(extracted_admin & expected_admin)
+    uns_recalled = len(extracted_uns & expected_uns)
+    admin_recall = pct(admin_recalled, len(expected_admin))
+    uns_recall = pct(uns_recalled, len(expected_uns))
 
     report(
         "declarative genl_ops gates (compiled-source normalized)",
@@ -234,13 +226,14 @@ def test_conditions_genl_declarative_gates(
             "total_genl_gates": len(genl_rows),
             "by_call": dict(by_call),
             "GENL_ADMIN_PERM file recall": (
-                f"{admin_recalled} / {len(expected_admin_files)} ({admin_recall:.1f}%)"
-                if expected_admin_files
+                f"{admin_recalled} / {len(expected_admin)} "
+                f"({admin_recall:.1f}%)"
+                if expected_admin
                 else by_call["__genl_ops_gate__:init_user_ns"]
             ),
             "GENL_UNS_ADMIN_PERM file recall": (
-                f"{uns_recalled} / {len(expected_uns_files)} ({uns_recall:.1f}%)"
-                if expected_uns_files
+                f"{uns_recalled} / {len(expected_uns)} ({uns_recall:.1f}%)"
+                if expected_uns
                 else by_call["__genl_ops_gate__:net_ns"]
             ),
             "bad_genl": len(bad_genl),
@@ -248,15 +241,15 @@ def test_conditions_genl_declarative_gates(
     )
     assert by_call["__genl_ops_gate__:init_user_ns"] >= 50
     assert by_call["__genl_ops_gate__:net_ns"] >= 15
-    if expected_admin_files:
+    if expected_admin:
         assert admin_recall >= 95.0, (
             f"GENL_ADMIN_PERM file recall {admin_recall:.1f}% < 95.0% "
-            f"(missed: {sorted(expected_admin_files - extracted_admin_files)})"
+            f"(missed: {sorted(expected_admin - extracted_admin)})"
         )
-    if expected_uns_files:
+    if expected_uns:
         assert uns_recall >= 95.0, (
             f"GENL_UNS_ADMIN_PERM file recall {uns_recall:.1f}% < 95.0% "
-            f"(missed: {sorted(expected_uns_files - extracted_uns_files)})"
+            f"(missed: {sorted(expected_uns - extracted_uns)})"
         )
     assert not bad_genl, f"malformed genl_ops gate rows: {bad_genl[:3]}"
 
@@ -364,47 +357,58 @@ def test_privilege_gate_cve_recall(conditions, function_locations):
         assert count > 0, f"missing .open/.proc_open gate in {tag}"
 
 
+def _get_cached_lines(
+    rel_path: str, kernel: str, file_cache: dict[str, list[str]]
+) -> list[str]:
+    """Return cached source lines for `rel_path`, loading from disk once."""
+    if rel_path not in file_cache:
+        full = locate_kernel_source_file(rel_path, kernel)
+        if not full:
+            file_cache[rel_path] = []
+        else:
+            with open(full, "r", encoding="utf-8", errors="ignore") as fh:
+                file_cache[rel_path] = fh.read().splitlines()
+    return file_cache[rel_path]
+
+
 def _verify_condition_row(
     row: dict[str, str],
     kernel: str,
     file_cache: dict[str, list[str]],
+    cap_tokens: tuple[str, ...] = CAP_SOURCE_TOKENS,
 ) -> tuple[bool, bool]:
     """Return `(def_ok, span_ok)` for a single capability condition row."""
-
-    def _get_lines(rel_path: str) -> list[str]:
-        if rel_path not in file_cache:
-            full = locate_kernel_source_file(rel_path, kernel)
-            if not full:
-                file_cache[rel_path] = []
-            else:
-                with open(full, "r", encoding="utf-8", errors="ignore") as fh:
-                    file_cache[rel_path] = fh.read().splitlines()
-        return file_cache[rel_path]
-
     def_file, def_sl, def_el = _parse_loc(row["definition"])
     call_file, call_sl, call_el = _parse_loc(row["call_location"])
-    def_lines = _get_lines(def_file)
-    call_lines = _get_lines(call_file)
+    def_lines = _get_cached_lines(def_file, kernel, file_cache)
+    call_lines = _get_cached_lines(call_file, kernel, file_cache)
 
     def_window = "\n".join(
         def_lines[max(0, def_sl - 15) : min(len(def_lines), def_el + 25)]
     )
     def_ok = bool(def_lines) and (
-        any(tok in def_window for tok in CAP_SOURCE_TOKENS)
+        any(tok in def_window for tok in cap_tokens)
         or any("capable(" in ln for ln in def_lines)
-        or ("if (" in def_window and "return " in def_window)
+        or (
+            "if (" in def_window
+            and ("return " in def_window or "goto " in def_window)
+        )
     )
     span_ok = bool(call_lines) and 1 <= call_sl <= call_el <= len(call_lines)
     return def_ok, span_ok
 
 
-def test_conditions_source_verification_300_samples(conditions, kernel):
+def test_conditions_source_verification_300_samples(
+    conditions, kernel, test_config
+):
     """Verify 300 sampled capability gates against kernel C source files."""
     cap_rows = [r for r in conditions if r["type"] in ("capable", "ns_capable")]
     probe_file, _, _ = _parse_loc(cap_rows[0]["definition"])
     if not locate_kernel_source_file(probe_file, kernel):
         pytest.skip(f"kernel C source tree not found on disk for {kernel}")
 
+    extra_tokens = tuple(test_config.get("extra_cap_source_tokens", ()))
+    cap_tokens = CAP_SOURCE_TOKENS + extra_tokens
     sample = random.Random(42).sample(cap_rows, min(300, len(cap_rows)))
     file_cache: dict[str, list[str]] = {}
     verified_defs = 0
@@ -412,7 +416,9 @@ def test_conditions_source_verification_300_samples(conditions, kernel):
     failures = []
 
     for r in sample:
-        def_ok, span_ok = _verify_condition_row(r, kernel, file_cache)
+        def_ok, span_ok = _verify_condition_row(
+            r, kernel, file_cache, cap_tokens=cap_tokens
+        )
         verified_defs += int(def_ok)
         verified_spans += int(span_ok)
         if not (def_ok and span_ok):

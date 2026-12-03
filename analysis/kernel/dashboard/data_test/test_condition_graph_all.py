@@ -74,21 +74,23 @@ def test_conditions_node_functions_exist_in_function_locations(
     )
 
 
-def test_conditions_node_distribution(conditions_node, baseline_path):
-    """Verify conditions_node row count against baseline when un-sampled."""
+def test_conditions_node_distribution(
+    conditions_node_total_rows, baseline_path
+):
+    """Verify full conditions_node row count against baseline."""
     base = load_baseline(baseline_path, "conditions_node")
-    if not base or len(conditions_node) == 250000:
-        pytest.skip("no baseline recorded or SQLite sample limit active")
-    ratio = len(conditions_node) / base["rows"]
+    if not base or not base.get("rows"):
+        pytest.skip("no baseline recorded for conditions_node (--baseline)")
+    ratio = conditions_node_total_rows / base["rows"]
     report(
         "conditions_node distribution",
         {
-            "rows": len(conditions_node),
+            "rows": conditions_node_total_rows,
             "baseline rows": base["rows"],
             "ratio": f"{ratio:.2f}x",
         },
     )
     assert ratio >= 0.35, (
         f"conditions_node row count dropped below 35% of baseline "
-        f"({len(conditions_node)} vs {base['rows']})"
+        f"({conditions_node_total_rows} vs {base['rows']})"
     )

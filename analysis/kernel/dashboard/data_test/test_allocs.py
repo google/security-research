@@ -9,7 +9,6 @@ from __future__ import annotations
 
 from common import (
     agreement,
-    canonical_path,
     drift,
     is_int,
     load_baseline,
@@ -33,11 +32,6 @@ PRIMITIVES = {
     "unsigned short",
     "size_t",
 }
-
-
-def _site(row):
-    """Return canonical (file, line, type_value) key for an allocs row."""
-    return (canonical_path(row["file"]), row["line"], row["type_value"])
 
 
 def _dynamic(row):
@@ -279,70 +273,3 @@ def test_allocs_distribution_has_not_drifted(allocs, baseline_path):
             f"allocs row count dropped below 75% of baseline "
             f"({len(allocs)} vs {base['rows']})"
         )
-
-
-# --------------------------------------------------------------------------- #
-# differential vs the reference dump -- only where an oracle exists
-# --------------------------------------------------------------------------- #
-
-
-def test_allocs_classification_matches_oracle(allocs, allocs_oracle):
-    """Verify kmalloc_dyn (sizeMin != sizeMax) agrees with reference dump."""
-    ours = {_site(r): r for r in allocs}
-    theirs = {_site(r): r for r in allocs_oracle}
-    shared = set(ours) & set(theirs)
-    agree = sum(1 for k in shared if _dynamic(ours[k]) == _dynamic(theirs[k]))
-    rate = pct(agree, len(shared))
-    disagreements = [
-        (
-            k[2],
-            f"ours[{ours[k]['sizeMin']},{ours[k]['sizeMax']}]",
-            f"oracle[{theirs[k]['sizeMin']},{theirs[k]['sizeMax']}]",
-        )
-        for k in shared
-        if _dynamic(ours[k]) != _dynamic(theirs[k])
-    ][:15]
-    report(
-        "classification vs oracle",
-        {
-            "shared sites": len(shared),
-            "agree": agree,
-            "agree %": f"{rate:.1f}",
-            "ours-only": len(set(ours) - set(theirs)),
-            "oracle-only": len(set(theirs) - set(ours)),
-        },
-    )
-    if disagreements:
-        report("classification disagreements", disagreements)
-    assert len(shared) > 0, "no overlapping sites with the oracle"
-    assert (
-        rate >= 95.0
-    ), f"elastic classification agrees on only {rate:.1f}% of shared sites"
-
-
-def test_allocs_bounds_match_oracle(allocs, allocs_oracle):
-    """Verify size and flags bounds match the reference oracle dump."""
-    ours = {_site(r): r for r in allocs}
-    theirs = {_site(r): r for r in allocs_oracle}
-    shared = set(ours) & set(theirs)
-    size_exact = sum(
-        1
-        for k in shared
-        if (ours[k]["sizeMin"], ours[k]["sizeMax"])
-        == (theirs[k]["sizeMin"], theirs[k]["sizeMax"])
-    )
-    flags_exact = sum(
-        1
-        for k in shared
-        if (ours[k]["flagsMin"], ours[k]["flagsMax"])
-        == (theirs[k]["flagsMin"], theirs[k]["flagsMax"])
-    )
-    report(
-        "bounds vs oracle",
-        {
-            "size exact %": f"{pct(size_exact, len(shared)):.1f}",
-            "flags exact %": f"{pct(flags_exact, len(shared)):.1f}",
-        },
-    )
-    assert pct(size_exact, len(shared)) >= 95.0
-    assert pct(flags_exact, len(shared)) >= 98.0

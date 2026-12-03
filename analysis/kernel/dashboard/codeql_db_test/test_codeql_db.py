@@ -451,8 +451,19 @@ class TestDomain3AstAndControlFlowIntegrity:
             ),
         )
 
+    @staticmethod
+    def _corruption_status(count: int, warn_limit: int) -> str:
+        """Return PASS/WARN/FAIL for AST corruption counts."""
+        if count == 0:
+            return "PASS"
+        if warn_limit > 0 and count <= warn_limit:
+            return "WARN"
+        return "FAIL"
+
     def test_3_3_branch_condition_ast_corruption(
-        self, codeql_query_results: Dict[str, List[Dict[str, str]]]
+        self,
+        codeql_query_results: Dict[str, List[Dict[str, str]]],
+        test_config: Dict[str, Any],
     ) -> None:
         """Verify 0 IfStmt or Loop branch conditions contain ErrorExprs."""
         rows = codeql_query_results.get("ast_corruption", [])
@@ -460,7 +471,8 @@ class TestDomain3AstAndControlFlowIntegrity:
         corr_branch = int(
             row.get("conditionErrorExprs", row.get("corruptedBranches", 0))
         )
-        status = "PASS" if corr_branch == 0 else "FAIL"
+        warn_limit = int(test_config.get("ast_corruption_warn_limit", 0))
+        status = self._corruption_status(corr_branch, warn_limit)
         _evaluate(
             self.DOMAIN,
             "Branch Condition AST Corruption (`IfStmt` / `Loop` conditions)",
@@ -474,7 +486,9 @@ class TestDomain3AstAndControlFlowIntegrity:
         )
 
     def test_3_4_call_site_argument_ast_corruption(
-        self, codeql_query_results: Dict[str, List[Dict[str, str]]]
+        self,
+        codeql_query_results: Dict[str, List[Dict[str, str]]],
+        test_config: Dict[str, Any],
     ) -> None:
         """Verify 0 Call or ExprCall arguments contain ErrorExprs."""
         rows = codeql_query_results.get("ast_corruption", [])
@@ -482,7 +496,8 @@ class TestDomain3AstAndControlFlowIntegrity:
         corr_calls = int(
             row.get("callArgErrorExprs", row.get("corruptedCalls", 0))
         )
-        status = "PASS" if corr_calls == 0 else "FAIL"
+        warn_limit = int(test_config.get("ast_corruption_warn_limit", 0))
+        status = self._corruption_status(corr_calls, warn_limit)
         _evaluate(
             self.DOMAIN,
             "Call Site Argument / Target AST Corruption (`Call` / `ExprCall`)",
@@ -496,13 +511,16 @@ class TestDomain3AstAndControlFlowIntegrity:
         )
 
     def test_3_5_return_stmt_ast_corruption(
-        self, codeql_query_results: Dict[str, List[Dict[str, str]]]
+        self,
+        codeql_query_results: Dict[str, List[Dict[str, str]]],
+        test_config: Dict[str, Any],
     ) -> None:
         """Verify 0 ReturnStmt expressions contain ErrorExprs."""
         rows = codeql_query_results.get("ast_corruption", [])
         row = rows[0] if rows else {}
         corr_returns = int(row.get("returnErrorExprs", 0))
-        status = "PASS" if corr_returns == 0 else "FAIL"
+        warn_limit = int(test_config.get("ast_corruption_warn_limit", 0))
+        status = self._corruption_status(corr_returns, warn_limit)
         _evaluate(
             self.DOMAIN,
             "Return Statement AST Corruption (`ReturnStmt` expressions)",

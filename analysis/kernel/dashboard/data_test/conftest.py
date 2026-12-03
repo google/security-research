@@ -41,7 +41,13 @@ import re
 import sqlite3
 import sys
 
-from common import canonical_path, clean, load_rows, sniff_delimiter
+from common import (
+    canonical_path,
+    clean,
+    load_rows,
+    load_test_config,
+    sniff_delimiter,
+)
 import pytest
 
 # --------------------------------------------------------------------------- #
@@ -56,6 +62,14 @@ _OPTIONS = [
     ("--btf-db", "Path to BTF SQLite database file containing 'types' table"),
     ("--db", "Alias for --btf-db (path to SQLite database file)"),
     ("--kernel", "Kernel version under test, for reporting"),
+    (
+        "--kernel-src-dir",
+        "Optional path to kernel C source checkout (overrides KERNEL_SRC_DIR)",
+    ),
+    (
+        "--test-config",
+        "Optional JSON config file for build-profile test overrides",
+    ),
     ("--allocs", "allocs.ql output CSV"),
     ("--allocations", "allocations.ql / kmalloc_calls output CSV"),
     ("--field-access", "field-acces-type.ql / field_access output CSV"),
@@ -65,11 +79,9 @@ _OPTIONS = [
     ("--conditions-node", "condition-graph-all.ql output CSV"),
     ("--all-calls", "all-calls.ql output SARIF"),
     ("--btf", "BTF SQLite database (btf.db) or CSV (struct_name,struct_size)"),
-    ("--allocs-oracle", "Reference allocs dump (6.1.111 only)"),
     ("--syscall-node", "4-column syscall_node CSV"),
     ("--syscall-node-pairs", "2- or 3-column syscall-node-pairs.csv"),
     ("--syscall-node-locs", "6-column syscall-node-locs.csv"),
-    ("--syscall-node-oracle", "Reference syscall_node dump (6.1.111 only)"),
     ("--entry-node", "5-column entry_node CSV"),
     ("--entry-node-pairs", "3- or 4-column entry-node-pairs.csv"),
     ("--function-locations", "functions.ql / function_locations CSV"),
@@ -428,6 +440,40 @@ def _join_entry_pairs_and_locs(pairs_path: str, locs_path: str) -> list[dict]:
 # pylint: disable=redefined-outer-name
 
 
+@pytest.fixture(scope="session", autouse=True)
+def _apply_kernel_src_dir(pytestconfig):
+    """Apply --kernel-src-dir to KERNEL_SRC_DIR for the test session."""
+    src_opt = pytestconfig.getoption("--kernel-src-dir")
+    if not src_opt:
+        yield
+        return
+    src_path = Path(src_opt).expanduser().resolve()
+    if not src_path.is_dir():
+        raise pytest.UsageError(
+            f"--kernel-src-dir directory not found: {src_path}"
+        )
+    prev = os.environ.get("KERNEL_SRC_DIR")
+    os.environ["KERNEL_SRC_DIR"] = str(src_path)
+    try:
+        yield
+    finally:
+        if prev is None:
+            os.environ.pop("KERNEL_SRC_DIR", None)
+        else:
+            os.environ["KERNEL_SRC_DIR"] = prev
+
+
+@pytest.fixture(scope="session")
+def test_config(pytestconfig):
+    """Return optional data_test JSON overrides from --test-config."""
+    try:
+        return load_test_config(
+            pytestconfig.getoption("--test-config"), "data_test"
+        )
+    except ValueError as exc:
+        raise pytest.UsageError(str(exc)) from exc
+
+
 @pytest.fixture(scope="session")
 def kernel(pytestconfig):
     """Return kernel version string under test."""
@@ -706,6 +752,27 @@ def conditions_node(pytestconfig, sqlite_db):
 
 
 @pytest.fixture(scope="session")
+def conditions_node_total_rows(pytestconfig, sqlite_db, conditions_node):
+    """Return full `conditions_node` row count (exact even in SQLite mode)."""
+    path = _resolve_file(
+        pytestconfig,
+        "--conditions-node",
+        ["condition-graph-all.csv", "conditions_node.csv"],
+        "conditions_node output",
+    )
+    if not path and _has_sqlite_table(sqlite_db, "conditions_node"):
+        conn = sqlite3.connect(str(sqlite_db))
+        try:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM conditions_node"
+            ).fetchone()
+            return int(row[0])
+        finally:
+            conn.close()
+    return len(conditions_node)
+
+
+@pytest.fixture(scope="session")
 def all_calls_stats(pytestconfig, sqlite_db):
     """Return summary dict for all-calls CSV file or SQLite tables."""
     path = _resolve_file(
@@ -740,27 +807,6 @@ def all_calls_stats(pytestconfig, sqlite_db):
         "all-calls data not supplied (pass --all-calls, --results-dir with "
         "all-calls.csv, or --sqlite-db)"
     )
-
-
-@pytest.fixture(scope="session")
-def allocs_oracle(pytestconfig):
-    """Load reference allocs oracle rows from --allocs-oracle."""
-    path = pytestconfig.getoption("--allocs-oracle")
-    if not path:
-        return pytest.skip("no allocs oracle for this kernel (--allocs-oracle)")
-    if _has_sqlite_table(path, "allocs"):
-        return _query_sqlite_table(
-            path,
-            """
-            SELECT call_value, type_value, objectSize_value,
-                   allocSizeMin_value, allocSizeMax_value, allocSize_value,
-                   flagsMin_value, flagsMax_value, flags_value,
-                   call_uri, call_startLine, call_startColumn
-            FROM allocs
-            """,
-            ALLOCS_COLS_12,
-        )
-    return load_rows(path, ALLOCS_COLS_12)
 
 
 def _find_btf_target_path(pytestconfig) -> str | None:
@@ -946,26 +992,6 @@ def syscall_node_locs(pytestconfig, sqlite_db):
         "syscall-node-locs not supplied (pass --syscall-node-locs, "
         "--results-dir, or --sqlite-db)"
     )
-
-
-@pytest.fixture(scope="session")
-def syscall_node_oracle(pytestconfig):
-    """Load reference syscall_node oracle rows from --syscall-node-oracle."""
-    path = pytestconfig.getoption("--syscall-node-oracle")
-    if not path:
-        return pytest.skip(
-            "no syscall_node oracle for this kernel (--syscall-node-oracle)"
-        )
-    if _has_sqlite_table(path, "syscall_node"):
-        return _query_sqlite_table(
-            path,
-            (
-                "SELECT syscall, function, syscall_location, "
-                "function_location FROM syscall_node"
-            ),
-            SYSCALL_NODE_COLS,
-        )
-    return load_rows(path, SYSCALL_NODE_COLS)
 
 
 @pytest.fixture(scope="session")

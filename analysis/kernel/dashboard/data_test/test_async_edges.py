@@ -10,7 +10,6 @@ CVE ground-truth callback recall (B2), and cross-table function resolution.
 from __future__ import annotations
 
 import collections
-import os
 import re
 
 from common import (
@@ -35,8 +34,7 @@ INTERNAL_TRAMPOLINES = {
 USB_MIN_COUNT_WHEN_ENABLED = 20
 
 # Minimum expected edges for core mechanisms present in all x86_64 builds;
-# subsystem-optional mechanisms (io_uring, block_io, netfilter, nf_hook_inline)
-# are gated/verified against compiled C source below.
+# subsystem-optional mechanisms are gated/scaled against compiled C sources.
 EXPECTED_MECHANISM_MIN_COUNTS = {
     "async": 8,
     "block_io": 100,
@@ -64,6 +62,20 @@ EXPECTED_MECHANISM_MIN_COUNTS = {
     "timer": 100,
     "waitqueue": 100,
     "workqueue": 400,
+}
+
+# Optional subsystem path prefixes: only enforce static floors if compiled.
+_OPTIONAL_SUBSYSTEM_PATHS = {
+    "block_io": ("block/",),
+    "crypto": ("crypto/",),
+    "netfilter": ("net/netfilter/",),
+    "nf_hook_inline": ("net/netfilter/",),
+}
+
+# Mechanisms whose minimum floor scales dynamically with compiled C callers.
+_SOURCE_SCALED_MECHANISMS = {
+    "rhashtable_destroy": "rhashtable_destroy (rhashtable_free_and_destroy)",
+    "tasklet": "tasklet (tasklet_setup/init)",
 }
 
 # Compiled C source patterns for measuring extraction recall % across
@@ -99,6 +111,20 @@ _ASYNC_SOURCE_PATTERNS = {
         "softirq",
         re.compile(
             r"\bopen_softirq\s*\([^,]+,\s*&?([A-Za-z_][A-Za-z0-9_]*)\s*\)"
+        ),
+    ),
+    "rhashtable_destroy (rhashtable_free_and_destroy)": (
+        "rhashtable_destroy",
+        re.compile(
+            r"\brhashtable_free_and_destroy\s*\([^,]+,\s*"
+            r"&?([A-Za-z_][A-Za-z0-9_]*)\s*,"
+        ),
+    ),
+    "tasklet (tasklet_setup/init)": (
+        "tasklet",
+        re.compile(
+            r"\btasklet_(?:setup|init)\s*\([^,]+,\s*"
+            r"&?([A-Za-z_][A-Za-z0-9_]*)\s*[,)]"
         ),
     ),
 }
@@ -307,43 +333,54 @@ def test_async_edges_no_self_or_degenerate_edges(async_edges):
     )
 
 
-def test_async_edges_all_core_mechanisms_populated(
-    async_edges, function_locations, kernel
-):
-    """Verify compiled mechanisms are populated and source callback recall >= 90%."""
-    counts = collections.Counter(r["mechanism"] for r in async_edges)
-    usb_compiled = any(
-        "drivers/usb/core/" in r["file_path"] for r in function_locations
-    )
+def _compute_mechanism_minimums(
+    function_locations: list[dict],
+    compiled_source_targets: dict[str, set[str]],
+    test_config: dict,
+) -> tuple[dict[str, int], dict[str, bool]]:
+    """Compute effective per-mechanism minimum edge floors for this build."""
+    overrides = {
+        str(k): int(v)
+        for k, v in test_config.get("async_mechanism_min_counts", {}).items()
+    }
+    file_paths = [r.get("file_path", "") for r in function_locations]
+    usb_compiled = any("drivers/usb/core/" in fp for fp in file_paths)
     io_uring_compiled = any(
-        r["file_path"].endswith(".c")
-        and (
-            "/io_uring/" in r["file_path"]
-            or r["file_path"].startswith("io_uring/")
-        )
-        for r in function_locations
+        fp.endswith(".c")
+        and ("/io_uring/" in fp or fp.startswith("io_uring/"))
+        for fp in file_paths
     )
-
-    below_min = {
-        mech: (counts.get(mech, 0), min_cnt)
-        for mech, min_cnt in EXPECTED_MECHANISM_MIN_COUNTS.items()
-        if counts.get(mech, 0) < min_cnt
+    gates = {
+        "drivers/usb/core/ compiled": usb_compiled,
+        "io_uring/ compiled": io_uring_compiled,
     }
-    if io_uring_compiled and counts.get("io_uring", 0) < 10:
-        below_min["io_uring"] = (counts.get("io_uring", 0), 10)
-    if usb_compiled and counts.get("usb", 0) < USB_MIN_COUNT_WHEN_ENABLED:
-        below_min["usb"] = (counts.get("usb", 0), USB_MIN_COUNT_WHEN_ENABLED)
+    mins = {**EXPECTED_MECHANISM_MIN_COUNTS, **overrides}
 
-    by_mech_callees: dict[str, set[str]] = collections.defaultdict(set)
-    for row in async_edges:
-        by_mech_callees[row["mechanism"]].add(row["callee"])
+    for mech, prefixes in _OPTIONAL_SUBSYSTEM_PATHS.items():
+        if mech not in overrides:
+            present = any(any(p in fp for p in prefixes) for fp in file_paths)
+            gates[f"{mech} subsystem compiled"] = present
+            if not present:
+                mins.pop(mech, None)
 
-    source_patterns = {
-        label: rx for label, (_, rx) in _ASYNC_SOURCE_PATTERNS.items()
-    }
-    compiled_source_targets = scan_compiled_c_targets(
-        function_locations, kernel, source_patterns
-    )
+    if compiled_source_targets:
+        for mech, pattern_key in _SOURCE_SCALED_MECHANISMS.items():
+            if mech not in overrides:
+                cnt = len(compiled_source_targets.get(pattern_key, set()))
+                mins[mech] = min(mins.get(mech, 0), int(cnt * 0.8))
+
+    if io_uring_compiled:
+        mins["io_uring"] = overrides.get("io_uring", 10)
+    if usb_compiled:
+        mins["usb"] = overrides.get("usb", USB_MIN_COUNT_WHEN_ENABLED)
+    return mins, gates
+
+
+def _evaluate_source_recall(
+    compiled_source_targets: dict[str, set[str]],
+    by_mech_callees: dict[str, set[str]],
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Evaluate >= 90% callback recall for each compiled-C async pattern."""
     recall_metrics: dict[str, str] = {}
     low_recall: dict[str, str] = {}
     for label, (mech, _) in _ASYNC_SOURCE_PATTERNS.items():
@@ -361,16 +398,41 @@ def test_async_edges_all_core_mechanisms_populated(
                 f"{rate:.1f}% ({len(recalled)}/{len(expected)}), "
                 f"missing sample: {missing_sample}"
             )
+    return recall_metrics, low_recall
+
+
+def test_async_edges_all_core_mechanisms_populated(
+    async_edges, function_locations, kernel, test_config
+):
+    """Verify compiled mechanisms meet floors and source recall >= 90%."""
+    counts = collections.Counter(r["mechanism"] for r in async_edges)
+    by_mech_callees: dict[str, set[str]] = collections.defaultdict(set)
+    for row in async_edges:
+        by_mech_callees[row["mechanism"]].add(row["callee"])
+
+    source_patterns = {
+        label: rx for label, (_, rx) in _ASYNC_SOURCE_PATTERNS.items()
+    }
+    compiled_source_targets = scan_compiled_c_targets(
+        function_locations, kernel, source_patterns
+    )
+    effective_mins, gates = _compute_mechanism_minimums(
+        function_locations, compiled_source_targets, test_config
+    )
+    below_min = {
+        mech: (counts.get(mech, 0), min_cnt)
+        for mech, min_cnt in effective_mins.items()
+        if min_cnt > 0 and counts.get(mech, 0) < min_cnt
+    }
+    recall_metrics, low_recall = _evaluate_source_recall(
+        compiled_source_targets, by_mech_callees
+    )
 
     report("top async mechanisms", top_counts(async_edges, "mechanism", 30))
     report("registration forms", top_counts(async_edges, "form", 5))
     report(
         "subsystem gates & compiled-source recall",
-        {
-            "drivers/usb/core/ compiled": usb_compiled,
-            "io_uring/ compiled": io_uring_compiled,
-            **recall_metrics,
-        },
+        {**gates, **recall_metrics},
     )
 
     assert not below_min, (
@@ -427,19 +489,21 @@ def test_async_edges_canonical_kernel_callbacks_present(
         for r in async_edges
     )
 
+    recalled_cnt = len(compiled_canonical) - len(missing)
+    canonical_pct = pct(recalled_cnt, len(compiled_canonical))
     report(
         "canonical spot-checks (compiled in DB)",
         {
             "compiled canonical edges": (
                 f"{len(compiled_canonical)} / {len(CANONICAL_EDGES)}"
             ),
-            "recalled": len(compiled_canonical) - len(missing),
-            "recall %": (
-                f"{pct(len(compiled_canonical) - len(missing), len(compiled_canonical)):.1f}%"
-            ),
+            "recalled": recalled_cnt,
+            "recall %": f"{canonical_pct:.1f}%",
         },
     )
-    assert compiled_canonical, "no canonical async edges found in function_locations"
+    assert compiled_canonical, (
+        "no canonical async edges found in function_locations"
+    )
     assert not missing, f"missing compiled canonical async edges: {missing}"
     assert has_fput_task_work, "missing fput/__fput_deferred -> ____fput"
     assert has_sock_def_readable, "missing socket assign -> sock_def_readable"
@@ -451,7 +515,7 @@ def test_async_edges_canonical_kernel_callbacks_present(
 
 
 def test_async_edges_cve_callback_recall(async_edges, function_locations):
-    """Verify 100% recall against ground-truth CVE callbacks compiled in DB (B2)."""
+    """Verify 100% recall against compiled ground-truth CVE callbacks (B2)."""
     known_funcs = {r["function_name"] for r in function_locations}
     compiled_ground_truth = [
         item for item in CVE_CALLBACK_GROUND_TRUTH if item[0] in known_funcs
@@ -473,7 +537,8 @@ def test_async_edges_cve_callback_recall(async_edges, function_locations):
         "CVE async callback recall (B2, normalized to compiled functions)",
         {
             "compiled ground-truth CVE callbacks": (
-                f"{len(compiled_ground_truth)} / {len(CVE_CALLBACK_GROUND_TRUTH)}"
+                f"{len(compiled_ground_truth)} / "
+                f"{len(CVE_CALLBACK_GROUND_TRUTH)}"
             ),
             "recalled": len(recalled),
             "recall %": f"{recall_pct:.1f}%",

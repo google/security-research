@@ -174,58 +174,82 @@ def test_ops_targets_cover_known_ops_structs(ops_targets):
     ), f"none of {sorted(expected)} appear among {len(parents)} parent structs"
 
 
-def test_ops_targets_indirect_idioms(
-    ops_targets, function_locations, kernel
-):
-    """Verify dynamic assign, local-var def-use, and genl split ops idioms."""
-    known_funcs = {r["function_name"] for r in function_locations}
-    open_fs = {
-        r["target"]
-        for r in ops_targets
-        if r["parent"] == "file_operations"
-        and r["field"] == "open"
-        and r["exprcall_file"].endswith("fs/open.c")
-    }
-    proto_sendmsg = {
-        r["target"]
-        for r in ops_targets
-        if r["parent"] == "proto" and r["field"] == "sendmsg"
-    }
-    sock_sendmsg = {
-        r["target"]
-        for r in ops_targets
-        if r["parent"] == "proto_ops"
-        and r["field"] == "sendmsg"
-        and r["exprcall_file"].endswith("net/socket.c")
-    }
-    shrinker_targets = {
-        r["target"] for r in ops_targets if r["parent"] == "shrinker"
-    }
+def _collect_ops_target_sets(
+    ops_targets: list[dict],
+) -> dict[str, set]:
+    """Partition ops_targets into per-idiom target sets."""
     genl_parents = (
         "genl_ops",
         "genl_small_ops",
         "genl_split_ops",
         "genl_family",
     )
-    genl_targets = {
-        r["target"]
-        for r in ops_targets
-        if r["parent"] in genl_parents and r["field"] in ("doit", "dumpit")
-    }
-    genl_fields = {
-        r["field"] for r in ops_targets if r["parent"] in genl_parents
-    }
-    nl_cfg_targets = {
-        r["target"]
-        for r in ops_targets
-        if r["parent"] == "netlink_kernel_cfg" and r["field"] == "input"
-    }
-    async_leaks = {
-        (r["parent"], r["field"])
-        for r in ops_targets
-        if (r["parent"], r["field"]) in FORBIDDEN_ASYNC_PARENTS_FIELDS
+    return {
+        "open_fs": {
+            r["target"]
+            for r in ops_targets
+            if r["parent"] == "file_operations"
+            and r["field"] == "open"
+            and r["exprcall_file"].endswith("fs/open.c")
+        },
+        "proto_sendmsg": {
+            r["target"]
+            for r in ops_targets
+            if r["parent"] == "proto" and r["field"] == "sendmsg"
+        },
+        "sock_sendmsg": {
+            r["target"]
+            for r in ops_targets
+            if r["parent"] == "proto_ops"
+            and r["field"] == "sendmsg"
+            and r["exprcall_file"].endswith("net/socket.c")
+        },
+        "shrinker": {
+            r["target"] for r in ops_targets if r["parent"] == "shrinker"
+        },
+        "genl_targets": {
+            r["target"]
+            for r in ops_targets
+            if r["parent"] in genl_parents
+            and r["field"] in ("doit", "dumpit")
+        },
+        "genl_fields": {
+            r["field"] for r in ops_targets if r["parent"] in genl_parents
+        },
+        "nl_cfg": {
+            r["target"]
+            for r in ops_targets
+            if r["parent"] == "netlink_kernel_cfg" and r["field"] == "input"
+        },
+        "async_leaks": {
+            (r["parent"], r["field"])
+            for r in ops_targets
+            if (r["parent"], r["field"]) in FORBIDDEN_ASYNC_PARENTS_FIELDS
+        },
     }
 
+
+def _recall_summary(
+    extracted: set[str], expected: set[str]
+) -> tuple[float, str]:
+    """Return `(recall_pct, formatted_summary)` for compiled-C recall."""
+    if not expected:
+        return 100.0, str(len(extracted))
+    recalled = len(extracted & expected)
+    rate = pct(recalled, len(expected))
+    summary = (
+        f"{recalled} / {len(expected)} ({rate:.1f}%, "
+        f"total extracted: {len(extracted)})"
+    )
+    return rate, summary
+
+
+def test_ops_targets_indirect_idioms(
+    ops_targets, function_locations, kernel
+):
+    """Verify dynamic assign, local-var def-use, and genl split ops idioms."""
+    known_funcs = {r["function_name"] for r in function_locations}
+    sets = _collect_ops_target_sets(ops_targets)
     src_gt = scan_compiled_c_targets(
         function_locations,
         kernel,
@@ -247,51 +271,37 @@ def test_ops_targets_indirect_idioms(
     fops_open_src = src_gt.get("fops_open", set())
     shrinker_src = src_gt.get("shrinker", set())
     genl_src = src_gt.get("genl", set())
-    fops_open_recalled = len(open_fs & fops_open_src)
-    shrinker_recalled = len(shrinker_targets & shrinker_src)
-    genl_recalled = len(genl_targets & genl_src)
-    fops_open_recall = pct(fops_open_recalled, len(fops_open_src))
-    shrinker_recall = pct(shrinker_recalled, len(shrinker_src))
-    genl_recall = pct(genl_recalled, len(genl_src))
+    recalls = {
+        "fops_open": _recall_summary(sets["open_fs"], fops_open_src),
+        "shrinker": _recall_summary(sets["shrinker"], shrinker_src),
+        "genl": _recall_summary(sets["genl_targets"], genl_src),
+    }
 
     report(
         "indirect ops idiom coverage (compiled-source normalized)",
         {
-            "do_dentry_open recall (compiled C)": (
-                f"{fops_open_recalled} / {len(fops_open_src)} "
-                f"({fops_open_recall:.1f}%, total extracted: {len(open_fs)})"
-                if fops_open_src
-                else len(open_fs)
-            ),
-            "proto.sendmsg targets": len(proto_sendmsg),
-            "sock_sendmsg_nosec targets": len(sock_sendmsg),
-            "shrinker recall (compiled C)": (
-                f"{shrinker_recalled} / {len(shrinker_src)} "
-                f"({shrinker_recall:.1f}%, total extracted: {len(shrinker_targets)})"
-                if shrinker_src
-                else len(shrinker_targets)
-            ),
-            "genl doit/dumpit recall (compiled C)": (
-                f"{genl_recalled} / {len(genl_src)} "
-                f"({genl_recall:.1f}%, total extracted: {len(genl_targets)})"
-                if genl_src
-                else len(genl_targets)
-            ),
-            "genl fields present": sorted(genl_fields),
-            "netlink_kernel_cfg.input targets": len(nl_cfg_targets),
-            "async leaks": len(async_leaks),
+            "do_dentry_open recall (compiled C)": recalls["fops_open"][1],
+            "proto.sendmsg targets": len(sets["proto_sendmsg"]),
+            "sock_sendmsg_nosec targets": len(sets["sock_sendmsg"]),
+            "shrinker recall (compiled C)": recalls["shrinker"][1],
+            "genl doit/dumpit recall (compiled C)": recalls["genl"][1],
+            "genl fields present": sorted(sets["genl_fields"]),
+            "netlink_kernel_cfg.input targets": len(sets["nl_cfg"]),
+            "async leaks": len(sets["async_leaks"]),
         },
     )
 
-    assert ({"ext4_file_open", "generic_file_open"} & known_funcs) <= open_fs
+    assert (
+        {"ext4_file_open", "generic_file_open"} & (fops_open_src or known_funcs)
+    ) <= sets["open_fs"]
     assert (
         {"tcp_sendmsg", "udp_sendmsg", "raw_sendmsg", "ping_v4_sendmsg"}
         & known_funcs
-    ) <= proto_sendmsg
+    ) <= sets["proto_sendmsg"]
     assert (
         {"unix_stream_sendmsg", "netlink_sendmsg", "packet_sendmsg"}
         & known_funcs
-    ) <= sock_sendmsg
+    ) <= sets["sock_sendmsg"]
     assert (
         {
             "super_cache_scan",
@@ -300,26 +310,28 @@ def test_ops_targets_indirect_idioms(
             "scan_shadow_nodes",
         }
         & known_funcs
-    ) <= shrinker_targets
+    ) <= sets["shrinker"]
     if fops_open_src:
-        assert fops_open_recall >= 95.0, (
+        assert recalls["fops_open"][0] >= 95.0, (
             f"file_operations.open recall against compiled C source is "
-            f"{fops_open_recall:.1f}% < 95.0% "
-            f"(missed: {sorted(fops_open_src - open_fs)[:10]})"
+            f"{recalls['fops_open'][0]:.1f}% < 95.0% "
+            f"(missed: {sorted(fops_open_src - sets['open_fs'])[:10]})"
         )
     if shrinker_src:
-        assert shrinker_recall >= 95.0, (
+        assert recalls["shrinker"][0] >= 95.0, (
             f"shrinker callback recall against compiled C source is "
-            f"{shrinker_recall:.1f}% < 95.0% "
-            f"(missed: {sorted(shrinker_src - shrinker_targets)[:10]})"
+            f"{recalls['shrinker'][0]:.1f}% < 95.0% "
+            f"(missed: {sorted(shrinker_src - sets['shrinker'])[:10]})"
         )
     if genl_src:
-        assert genl_recall >= 95.0, (
+        assert recalls["genl"][0] >= 95.0, (
             f"genl doit/dumpit callback recall against compiled C source is "
-            f"{genl_recall:.1f}% < 95.0% "
-            f"(missed: {sorted(genl_src - genl_targets)[:10]})"
+            f"{recalls['genl'][0]:.1f}% < 95.0% "
+            f"(missed: {sorted(genl_src - sets['genl_targets'])[:10]})"
         )
-    assert ({"ctrl_getfamily", "ctrl_dumpfamily"} & known_funcs) <= genl_targets
+    assert (
+        {"ctrl_getfamily", "ctrl_dumpfamily"} & known_funcs
+    ) <= sets["genl_targets"]
     expected_genl_fields = {
         "doit",
         "dumpit",
@@ -328,16 +340,16 @@ def test_ops_targets_indirect_idioms(
         "pre_doit",
         "post_doit",
     }
-    assert expected_genl_fields <= genl_fields, (
+    assert expected_genl_fields <= sets["genl_fields"], (
         "compatibleOpsField genl mapping missing fields: "
-        f"{sorted(expected_genl_fields - genl_fields)}"
+        f"{sorted(expected_genl_fields - sets['genl_fields'])}"
     )
     assert (
         {"genl_rcv", "rtnetlink_rcv", "nfnetlink_rcv"} & known_funcs
-    ) <= nl_cfg_targets
+    ) <= sets["nl_cfg"]
     assert (
-        not async_leaks
-     ), f"async_edges fields leaked into ops_targets: {async_leaks}"
+        not sets["async_leaks"]
+    ), f"async_edges fields leaked into ops_targets: {sets['async_leaks']}"
 
 
 def test_ops_target_line_ranges_are_ordered(ops_targets):

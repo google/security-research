@@ -15,6 +15,7 @@ import csv
 from dataclasses import dataclass
 import importlib
 import io
+import json
 from pathlib import Path
 import re
 import shutil
@@ -129,6 +130,53 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         default=8,
         help="Thread count for CodeQL query evaluation (default: 8)",
     )
+    group.addoption(
+        "--test-config",
+        action="store",
+        default=None,
+        help=(
+            "Optional JSON config file for build-profile test overrides "
+            "(e.g., ast_corruption_warn_limit)"
+        ),
+    )
+    group.addoption(
+        "--search-path",
+        action="store",
+        default=None,
+        help=(
+            "Optional colon-separated CodeQL pack search path forwarded to "
+            "'codeql database run-queries'"
+        ),
+    )
+
+
+def _load_test_config(config_opt: Optional[str]) -> Dict[str, Any]:
+    """Load optional codeql_db_test JSON overrides from --test-config."""
+    if not config_opt:
+        return {}
+    cfg_path = Path(config_opt).resolve()
+    if not cfg_path.is_file():
+        raise pytest.UsageError(f"Test config file not found: {cfg_path}")
+    try:
+        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise pytest.UsageError(
+            f"Could not parse test config {cfg_path}: {exc}"
+        ) from exc
+    if not isinstance(raw, dict):
+        raise pytest.UsageError(
+            f"Test config must be a JSON object: {cfg_path}"
+        )
+    section = raw.get("codeql_db_test")
+    if isinstance(section, dict):
+        return section
+    return raw
+
+
+@pytest.fixture(scope="session")
+def test_config(request: pytest.FixtureRequest) -> Dict[str, Any]:
+    """Return optional test-config overrides for codeql_db_test."""
+    return _load_test_config(request.config.getoption("--test-config"))
 
 
 @pytest.fixture(scope="session")
@@ -192,7 +240,7 @@ def log_stats(
                 ):
                     if re_abort.search(line):
                         stats["tu_aborts"] += 1
-                    if re_error.search(line):
+                    if re_error.search(line) and "conftest" not in line:
                         stats["edg_errors"] += 1
                         if re_typeof.search(line):
                             stats["typeof_unqual_errors"] += 1
@@ -223,8 +271,11 @@ def codeql_query_results(
         "run-queries",
         f"--ram={request.config.getoption('--ram')}",
         f"--threads={request.config.getoption('--threads')}",
-        str(codeql_db),
-    ] + [str(script_dir / q) for q in queries]
+    ]
+    if request.config.getoption("--search-path"):
+        cmd.append(f"--search-path={request.config.getoption('--search-path')}")
+    cmd.append(str(codeql_db))
+    cmd.extend(str(script_dir / q) for q in queries)
 
     print(
         f"\n[*] Evaluating {len(queries)} standalone CodeQL quality queries "

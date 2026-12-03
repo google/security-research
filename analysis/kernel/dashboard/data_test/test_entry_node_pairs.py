@@ -2,11 +2,10 @@
 from __future__ import annotations
 
 import collections
-import os
-import re
 import statistics
 
 from common import (
+    assert_reached_in_function_locations,
     group_sets,
     load_baseline,
     locate_kernel_source_file as _locate_kernel_source_file,
@@ -103,6 +102,8 @@ _MACRO_DEF_KEYWORDS = (
     "TESTPAGEFLAG",
     "SETPAGEFLAG",
     "CLEARPAGEFLAG",
+    "FOLIO_",
+    "PAGE_TYPE_OPS",
 )
 
 
@@ -208,30 +209,13 @@ def test_entry_node_pairs_not_empty(entry_node_pairs, kernel):
     ), "no reachability rows -- the closure produced nothing"
 
 
-def test_entry_seeds_and_taxonomy(
-    entry_node_pairs, function_locations, kernel
-):
-    """Verify compiled entry_kind categories, source root recall, and exclusions."""
-    known_funcs = {r["function_name"] for r in function_locations}
-    io_uring_compiled = bool(known_funcs & IO_URING_SEED_FUNCS)
-    active_expected_kinds = set(EXPECTED_ENTRY_KINDS)
-    if not io_uring_compiled:
-        active_expected_kinds.discard("io_uring")
-
-    kinds = {r["entry_kind"] for r in entry_node_pairs}
-    unknown_kinds = kinds - EXPECTED_ENTRY_KINDS
-    missing_kinds = active_expected_kinds - kinds
-
-    seeds = {r["entry"] for r in entry_node_pairs}
-    do_sys_seeds = {s for s in seeds if s.startswith("__do_sys_")}
-    chokepoint_seeds = seeds & FORBIDDEN_CHOKEPOINT_SEEDS
-
-    by_kind = group_sets(entry_node_pairs, "entry_kind", "entry")
-    bad_compat = {
-        s
-        for s in by_kind.get("compat_syscall", set())
-        if not s.startswith("__do_compat_sys_")
-    }
+def _compute_entry_source_recall(
+    by_kind: dict[str, set[str]],
+    function_locations: list[dict],
+    known_funcs: set[str],
+    kernel: str,
+) -> dict[str, object]:
+    """Measure compat_syscall, BPF_CALL_x, and vfs_reclaim compiled recall."""
     bpf_seeds = by_kind.get("bpf_entry", set())
     bpf_helpers = {s for s in bpf_seeds if s.startswith("____")}
     bpf_kfuncs = {s for s in bpf_seeds if not s.startswith("____")}
@@ -242,22 +226,51 @@ def test_entry_seeds_and_taxonomy(
     expected_compat = {
         fn for fn in known_funcs if fn.startswith("__do_compat_sys_")
     }
-    expected_bpf_helpers = {
+    expected_bpf = {
         f"____{name}"
         for name in compiled_source.get("bpf_helper", set())
         if f"____{name}" in known_funcs
     }
     expected_reclaim = compiled_source.get("vfs_reclaim", set())
 
-    compat_recalled = by_kind.get("compat_syscall", set()) & expected_compat
-    bpf_recalled = bpf_helpers & expected_bpf_helpers
-    reclaim_recalled = by_kind.get("vfs_reclaim", set()) & expected_reclaim
+    compat_rec = by_kind.get("compat_syscall", set()) & expected_compat
+    bpf_rec = bpf_helpers & expected_bpf
+    reclaim_rec = by_kind.get("vfs_reclaim", set()) & expected_reclaim
+
+    return {
+        "bpf_helpers": bpf_helpers,
+        "bpf_kfuncs": bpf_kfuncs,
+        "expected_compat": expected_compat,
+        "expected_bpf": expected_bpf,
+        "expected_reclaim": expected_reclaim,
+        "compat_recalled": compat_rec,
+        "bpf_recalled": bpf_rec,
+        "reclaim_recalled": reclaim_rec,
+        "compat_rate": pct(len(compat_rec), len(expected_compat)),
+        "bpf_rate": pct(len(bpf_rec), len(expected_bpf)),
+        "reclaim_rate": pct(len(reclaim_rec), len(expected_reclaim)),
+    }
+
+
+def test_entry_seeds_and_taxonomy(
+    entry_node_pairs, function_locations, kernel
+):
+    """Verify compiled entry_kind categories, recall, and exclusions."""
+    known_funcs = {r["function_name"] for r in function_locations}
+    active_expected_kinds = set(EXPECTED_ENTRY_KINDS)
+    if not known_funcs & IO_URING_SEED_FUNCS:
+        active_expected_kinds.discard("io_uring")
+
+    kinds = {r["entry_kind"] for r in entry_node_pairs}
+    seeds = {r["entry"] for r in entry_node_pairs}
+    by_kind = group_sets(entry_node_pairs, "entry_kind", "entry")
 
     # Note: entry_node_pairs only emits roots with >= 1 outgoing call edge;
     # pure leaf helpers/count_objects callbacks have 0 outgoing calls.
-    compat_rate = pct(len(compat_recalled), len(expected_compat))
-    bpf_rate = pct(len(bpf_recalled), len(expected_bpf_helpers))
-    reclaim_rate = pct(len(reclaim_recalled), len(expected_reclaim))
+    rec = _compute_entry_source_recall(
+        by_kind, function_locations, known_funcs, kernel
+    )
+    expected_reclaim = rec["expected_reclaim"]
 
     report(
         "entry seeds by kind",
@@ -270,17 +283,20 @@ def test_entry_seeds_and_taxonomy(
         "compiled entry root recall (non-leaf roots with >= 1 outgoing call)",
         {
             "compat_syscall recall": (
-                f"{len(compat_recalled)} / {len(expected_compat)} ({compat_rate:.1f}%)"
+                f"{len(rec['compat_recalled'])} / "
+                f"{len(rec['expected_compat'])} ({rec['compat_rate']:.1f}%)"
             ),
             "BPF_CALL_x helper recall": (
-                f"{len(bpf_recalled)} / {len(expected_bpf_helpers)} ({bpf_rate:.1f}%)"
+                f"{len(rec['bpf_recalled'])} / "
+                f"{len(rec['expected_bpf'])} ({rec['bpf_rate']:.1f}%)"
             ),
             "vfs_reclaim shrinker recall": (
-                f"{len(reclaim_recalled)} / {len(expected_reclaim)} ({reclaim_rate:.1f}%)"
+                f"{len(rec['reclaim_recalled'])} / {len(expected_reclaim)} "
+                f"({rec['reclaim_rate']:.1f}%)"
                 if expected_reclaim
                 else "source unavailable"
             ),
-            "BTF_ID_FLAGS kfuncs / direct": len(bpf_kfuncs),
+            "BTF_ID_FLAGS kfuncs / direct": len(rec["bpf_kfuncs"]),
         },
     )
     effective_min_roots = dict(EXPECTED_KIND_MIN_ROOTS)
@@ -294,33 +310,45 @@ def test_entry_seeds_and_taxonomy(
         for k, min_cnt in effective_min_roots.items()
         if k in active_expected_kinds and len(by_kind.get(k, set())) < min_cnt
     }
-    assert not unknown_kinds, f"unexpected entry_kind values: {unknown_kinds}"
-    assert not missing_kinds, f"missing entry_kind categories: {missing_kinds}"
-    assert not do_sys_seeds, (
-        f"__do_sys_ seeds leaked into entry_node: {do_sys_seeds}"
+    assert not kinds - EXPECTED_ENTRY_KINDS, (
+        f"unexpected entry_kind values: {kinds - EXPECTED_ENTRY_KINDS}"
     )
-    assert not chokepoint_seeds, (
-        f"chokepoint functions seeded as roots: {chokepoint_seeds}"
+    assert not active_expected_kinds - kinds, (
+        f"missing entry_kind categories: {active_expected_kinds - kinds}"
     )
+    assert not {s for s in seeds if s.startswith("__do_sys_")}, (
+        "__do_sys_ seeds leaked into entry_node"
+    )
+    assert not seeds & FORBIDDEN_CHOKEPOINT_SEEDS, (
+        f"chokepoint functions seeded: {seeds & FORBIDDEN_CHOKEPOINT_SEEDS}"
+    )
+    bad_compat = {
+        s
+        for s in by_kind.get("compat_syscall", set())
+        if not s.startswith("__do_compat_sys_")
+    }
     assert not bad_compat, (
         f"non-__do_compat_sys_ seeds in compat_syscall: {bad_compat}"
     )
-    assert bpf_helpers, "expected BPF_CALL_x ____* helper bodies in bpf_entry"
-    assert bpf_kfuncs, "expected BTF_ID_FLAGS kfuncs in bpf_entry"
+    assert rec["bpf_helpers"], "expected BPF_CALL_x ____* bodies in bpf_entry"
+    assert rec["bpf_kfuncs"], "expected BTF_ID_FLAGS kfuncs in bpf_entry"
     assert not below_min, (
         f"entry_kind root counts below minimum (actual, min): {below_min}"
     )
-    if expected_compat:
-        assert compat_rate >= 95.0, (
-            f"compat_syscall non-leaf root recall {compat_rate:.1f}% < 95%"
+    if rec["expected_compat"]:
+        assert rec["compat_rate"] >= 95.0, (
+            f"compat_syscall non-leaf root recall "
+            f"{rec['compat_rate']:.1f}% < 95%"
         )
-    if expected_bpf_helpers:
-        assert bpf_rate >= 85.0, (
-            f"BPF_CALL_x non-leaf helper root recall {bpf_rate:.1f}% < 85%"
+    if rec["expected_bpf"]:
+        assert rec["bpf_rate"] >= 85.0, (
+            f"BPF_CALL_x non-leaf helper root recall "
+            f"{rec['bpf_rate']:.1f}% < 85%"
         )
     if expected_reclaim:
-        assert reclaim_rate >= 80.0, (
-            f"vfs_reclaim non-leaf shrinker root recall {reclaim_rate:.1f}% < 80%"
+        assert rec["reclaim_rate"] >= 80.0, (
+            f"vfs_reclaim non-leaf shrinker root recall "
+            f"{rec['reclaim_rate']:.1f}% < 80%"
         )
 
 
@@ -385,22 +413,7 @@ def test_reached_functions_exist_in_function_locations(
     entry_node_pairs, function_locations
 ):
     """Every reached function should be a function the extractor recorded."""
-    known = {r["function_name"] for r in function_locations}
-    reached = {r["function"] for r in entry_node_pairs}
-    missing = reached - known
-    rate = pct(len(reached & known), len(reached))
-    report(
-        "reached vs function_locations",
-        {
-            "reached functions": len(reached),
-            "known functions": len(known),
-            "present %": f"{rate:.1f}",
-            "missing": len(missing),
-        },
-    )
-    assert rate >= 95.0, (
-        f"only {rate:.1f}% of reached functions appear in function_locations"
-    )
+    assert_reached_in_function_locations(entry_node_pairs, function_locations)
 
 
 def _collect_roots_and_sample(

@@ -87,7 +87,11 @@ def is_int(value: str) -> bool:
         return False
 
 
-def locate_kernel_source_file(raw_file: str, kernel: str) -> str | None:
+def locate_kernel_source_file(
+    raw_file: str,
+    kernel: str,
+    kernel_src_dir: str | None = None,
+) -> str | None:
     """Resolve `raw_file` to an on-disk kernel source file if available."""
     if not raw_file:
         return None
@@ -98,13 +102,17 @@ def locate_kernel_source_file(raw_file: str, kernel: str) -> str | None:
     if Path(clean_rel).is_file():
         return clean_rel
 
+    candidates = []
+    explicit_src = kernel_src_dir or os.environ.get("KERNEL_SRC_DIR", "")
+    if explicit_src:
+        candidates.append(Path(explicit_src).expanduser())
+
     workspace = Path(
         os.environ.get(
             "WORKSPACE_DIR",
             str(Path("~/kernel_codeql_workspace").expanduser()),
         )
     )
-    candidates = []
     if kernel and kernel != "unknown":
         clean_ver = kernel.lstrip("v")
         candidates.append(workspace / f"linux_v{clean_ver}")
@@ -118,6 +126,26 @@ def locate_kernel_source_file(raw_file: str, kernel: str) -> str | None:
         if candidate.is_file():
             return str(candidate)
     return None
+
+
+def iter_compiled_c_sources(
+    function_locations: list[dict], kernel: str
+):
+    """Yield `(raw_path, text)` for compiled `.c` files present on disk."""
+    compiled_c_files = sorted({
+        r["file_path"]
+        for r in function_locations
+        if r.get("file_path", "").endswith(".c")
+    })
+    for raw_path in compiled_c_files:
+        src_path = locate_kernel_source_file(raw_path, kernel)
+        if not src_path:
+            continue
+        try:
+            text = Path(src_path).read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        yield raw_path, text
 
 
 def _compile_patterns(
@@ -185,14 +213,7 @@ def scan_compiled_c_targets(
     compiled_res = _compile_patterns(patterns)
     results: dict[str, set[str]] = {k: set() for k in patterns}
 
-    for raw_path in compiled_c_files:
-        src_path = locate_kernel_source_file(raw_path, kernel)
-        if not src_path:
-            continue
-        try:
-            text = Path(src_path).read_text(encoding="utf-8", errors="ignore")
-        except OSError:
-            continue
+    for raw_path, text in iter_compiled_c_sources(function_locations, kernel):
         for key, rx in compiled_res.items():
             req_sub = (path_filter or {}).get(key)
             if not req_sub or canonical_path(raw_path).startswith(req_sub):
@@ -266,6 +287,25 @@ def load_baseline(path: str | Path | None, table: str) -> dict:
         return json.load(fh).get(table, {})
 
 
+def load_test_config(path: str | Path | None, section: str) -> dict:
+    """Load optional JSON build-profile overrides for `section`."""
+    if not path:
+        return {}
+    cfg_path = Path(path).expanduser().resolve()
+    if not cfg_path.is_file():
+        raise ValueError(f"Test config file not found: {cfg_path}")
+    try:
+        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(
+            f"Could not parse test config {cfg_path}: {exc}"
+        ) from exc
+    if not isinstance(raw, dict):
+        raise ValueError(f"Test config must be a JSON object: {cfg_path}")
+    sub = raw.get(section)
+    return sub if isinstance(sub, dict) else raw
+
+
 def drift(
     observed: float, expected: float, tolerance: float
 ) -> tuple[bool, str]:
@@ -294,3 +334,27 @@ def group_sets(
     for row in rows:
         out[row[key_col]].add(row[value_col])
     return dict(out)
+
+
+def assert_reached_in_function_locations(
+    rows: list[dict],
+    function_locations: list[dict],
+    min_pct: float = 95.0,
+) -> None:
+    """Assert at least `min_pct`% of reached functions exist in DB."""
+    known = {r["function_name"] for r in function_locations}
+    reached = {r["function"] for r in rows}
+    missing = reached - known
+    rate = pct(len(reached & known), len(reached))
+    report(
+        "reached vs function_locations",
+        {
+            "reached functions": len(reached),
+            "known functions": len(known),
+            "present %": f"{rate:.1f}",
+            "missing": len(missing),
+        },
+    )
+    assert rate >= min_pct, (
+        f"only {rate:.1f}% of reached functions appear in function_locations"
+    )

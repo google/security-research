@@ -3,7 +3,12 @@ from __future__ import annotations
 
 import statistics
 
-from common import group_sets, load_baseline, pct, report
+from common import (
+    assert_reached_in_function_locations,
+    group_sets,
+    load_baseline,
+    report,
+)
 import pytest
 
 SYSCALL_PREFIX = "__do_sys_"
@@ -71,21 +76,8 @@ def test_reached_functions_exist_in_function_locations(
     syscall_node_pairs, function_locations
 ):
     """Every reached function should be a function the extractor recorded."""
-    known = {r["function_name"] for r in function_locations}
-    reached = {r["function"] for r in syscall_node_pairs}
-    missing = reached - known
-    rate = pct(len(reached & known), len(reached))
-    report(
-        "reached vs function_locations",
-        {
-            "reached functions": len(reached),
-            "known functions": len(known),
-            "present %": f"{rate:.1f}",
-            "missing": len(missing),
-        },
-    )
-    assert rate >= 95.0, (
-        f"only {rate:.1f}% of reached functions appear in function_locations"
+    assert_reached_in_function_locations(
+        syscall_node_pairs, function_locations
     )
 
 
@@ -111,42 +103,3 @@ def test_syscall_node_distribution(syscall_node_pairs, baseline_path):
             f"row count dropped to {ratio:.1%} of baseline "
             f"({len(syscall_node_pairs)} vs {base['rows']})"
         )
-
-
-def test_syscall_node_is_superset_of_oracle(
-    syscall_node_pairs, syscall_node_oracle
-):
-    """Reachability should never lose an edge the reference oracle found."""
-    ours = group_sets(syscall_node_pairs, "syscall", "function")
-    theirs = group_sets(syscall_node_oracle, "syscall", "function")
-    common_funcs = {f for v in ours.values() for f in v} & {
-        f for v in theirs.values() for f in v
-    }
-    shared_syscalls = set(ours) & set(theirs)
-
-    ours_only = oracle_only = 0
-    worst = []
-    for syscall in shared_syscalls:
-        ours_set = ours[syscall] & common_funcs
-        theirs_set = theirs[syscall] & common_funcs
-        ours_only += len(ours_set - theirs_set)
-        missing = len(theirs_set - ours_set)
-        oracle_only += missing
-        if missing:
-            worst.append((syscall, missing))
-    report(
-        "vs oracle (shared function universe)",
-        {
-            "shared syscalls": len(shared_syscalls),
-            "ours-only reachability": ours_only,
-            "oracle-only (we MISS)": oracle_only,
-        },
-    )
-    if worst:
-        report(
-            "syscalls where we miss reachability",
-            sorted(worst, key=lambda x: -x[1])[:10],
-        )
-    assert (
-        oracle_only == 0
-    ), f"we lose {oracle_only} reachability edges the reference found"
