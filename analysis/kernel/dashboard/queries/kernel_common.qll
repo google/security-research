@@ -7,8 +7,9 @@ import cpp
 
 /**
  * Holds if `f` belongs to a standalone pre-boot binary, EFI firmware stub,
- * VDSO image, kexec purgatory, host build tool, or sample program rather than
- * the runtime kernel (`vmlinux` or loadable `.ko` modules).
+ * VDSO image, kexec purgatory, host build tool, sample program, or build-time
+ * feature-probe file (`conftest*.c`) rather than the runtime kernel (`vmlinux`
+ * or loadable `.ko` modules).
  */
 pragma[nomagic]
 predicate nonRuntimeKernelFile(File f) {
@@ -21,7 +22,8 @@ predicate nonRuntimeKernelFile(File f) {
     rel.matches("tools/%") or
     rel.matches("samples/%") or
     rel.matches("usr/%") or
-    rel.matches("Documentation/%")
+    rel.matches("Documentation/%") or
+    f.getBaseName().matches("conftest%.c")
   )
 }
 

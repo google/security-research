@@ -5,6 +5,7 @@ import kernel_common
 from Function fun, File f, string file, int startLine, int endLine
 where
   not fun.getName().matches("%assert%") and
+  not fun.getName().matches("conftest_%") and
   functionSignatureSpan(fun, f, startLine, endLine) and
   fun.getLocation().getFile() = f and
   file = f.getRelativePath()
