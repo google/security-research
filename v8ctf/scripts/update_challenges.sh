@@ -7,9 +7,9 @@ if ! command -v curl &> /dev/null || ! command -v jq &> /dev/null; then
     exit 1
 fi
 
-API_URL="https://chromiumdash.appspot.com/fetch_releases?channel=Stable&platform=Linux&num=1"
+API_URL="https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions.json"
 
-VERSION=$(curl -s "${API_URL}" | jq -r '.[0].version') || exit 1
+VERSION=$(curl -fsSL "${API_URL}" | jq -r '.channels.Stable.version') || exit 1
 
 VERSION_REGEX='^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$'
 if ! [[ "${VERSION}" =~ ${VERSION_REGEX} ]]; then
