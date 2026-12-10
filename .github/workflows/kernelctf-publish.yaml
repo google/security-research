@@ -88,7 +88,7 @@ jobs:
         uses: google-github-actions/upload-cloud-storage@c0f6160ff80057923ff50e5e567695cea181ec23 # v2.2.4
         with:
           path: ./artifacts
-          destination: kernelctf-build/artifacts/${{ needs.gate.outputs.artifact_backup_dir }}_${{ github.event.workflow_run.id }}
+          destination: kernelctf-build/artifacts/${{ needs.gate.outputs.artifact_backup_dir }}_${{ github.event.workflow_run.id }}_${{ github.event.workflow_run.run_attempt }}
           parent: false
           predefinedAcl: publicRead
           process_gcloudignore: false # removes warnings that .gcloudignore file does not exist
