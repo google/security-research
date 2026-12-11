@@ -27,6 +27,10 @@ QUERY_FILES=()
 
 #######################################
 # Prints CLI usage instructions and exits.
+# Globals:
+#   REPO_ROOT
+# Outputs:
+#   Writes usage text to stdout.
 #######################################
 usage() {
   cat <<EOF
@@ -37,13 +41,13 @@ Required Arguments:
   --codeql-db <dir>          Path to the compiled CodeQL database directory.
 
 Optional Arguments:
-  --btf-db <sqlite_file>     Path to BTF SQLite database file (e.g. btf.db or
-                             unified DB) for data_test BTF cross-validation.
-  --query <path_or_name>     Path to a single .ql file, a query name (e.g.
-                             'allocs.ql'), OR a directory containing .ql files.
+  --btf-db <sqlite_file>     Path to BTF SQLite DB (e.g. btf.db or unified DB)
+                             for data_test BTF cross-validation.
+  --query <path_or_name>     Single .ql file, query name (e.g. 'allocs.ql'),
+                             OR a directory of .ql files.
                              Defaults to '${REPO_ROOT}/queries' (16 queries).
   --output <dir>             Exact directory to store BQRS/CSV results.
-                             Defaults to '<queries_dir>/results/run_<timestamp>'.
+                             Defaults to '<queries_dir>/results/run_<ts>'.
   --kernel-src-dir <dir>     Optional kernel C source checkout for data_test.
   --test-config <json>       Optional JSON config for data_test overrides.
   --codeql-search-path <dir> Additional CodeQL pack search path (skips online
@@ -51,7 +55,7 @@ Optional Arguments:
   --codeql-bin <path>        Explicit path to the codeql CLI binary.
   --threads <N>              CodeQL thread count (default: 0 = all cores).
   --ram <MB>                 CodeQL RAM limit in MB (default: 80% MemTotal).
-  --auto-upgrade-codeql      Download/upgrade CodeQL CLI if DB version is newer.
+  --auto-upgrade-codeql      Download/upgrade CodeQL CLI if DB is newer.
   --skip-tests               Skip per-query data_test quality validation.
   -h, --help                 Show this help message.
 
@@ -67,7 +71,22 @@ EOF
 }
 
 #######################################
-# Parses command-line options.
+# Parses command-line options into global configuration variables.
+# Globals:
+#   AUTO_UPGRADE_OPT
+#   BASE_OUTPUT_DIR
+#   BTF_DB_PATH
+#   CODEQL_BIN
+#   CODEQL_DB_PATH
+#   CODEQL_RAM_OPT
+#   CODEQL_SEARCH_PATH
+#   CODEQL_THREADS_OPT
+#   KERNEL_SRC_DIR_OPT
+#   SKIP_TESTS
+#   TARGET_PATH
+#   TEST_CONFIG_OPT
+# Arguments:
+#   "$@" - Command-line arguments.
 #######################################
 parse_args() {
   while (($# > 0)); do
@@ -149,6 +168,12 @@ parse_args() {
 
 #######################################
 # Resolves TARGET_PATH into QUERIES_DIR and QUERY_FILES array.
+# Globals:
+#   DASHBOARD_QUERY_STEMS
+#   QUERIES_DIR
+#   QUERY_FILES
+#   REPO_ROOT
+#   TARGET_PATH
 #######################################
 resolve_query_files() {
   local target="${TARGET_PATH:-${REPO_ROOT}/queries}"
@@ -161,7 +186,7 @@ resolve_query_files() {
       if [[ -f "${QUERIES_DIR}/${stem}.ql" ]]; then
         QUERY_FILES+=("${QUERIES_DIR}/${stem}.ql")
       else
-        echo "[!] Warning: Dashboard query not found in ${QUERIES_DIR}: ${stem}.ql"
+        warn "Dashboard query not found in ${QUERIES_DIR}: ${stem}.ql"
       fi
     done
   elif [[ -f "${target}" ]]; then
@@ -193,6 +218,10 @@ resolve_query_files() {
 #######################################
 # Ensures qlpack.yml and pack dependencies are installed in QUERIES_DIR
 # (skipped when --codeql-search-path supplies offline packs).
+# Globals:
+#   CODEQL_BIN
+#   CODEQL_SEARCH_PATH
+#   QUERIES_DIR
 #######################################
 ensure_qlpack() {
   if [[ -n "${CODEQL_SEARCH_PATH}" ]]; then
@@ -201,7 +230,8 @@ ensure_qlpack() {
   fi
 
   echo "[*] Checking CodeQL pack configuration in ${QUERIES_DIR}..."
-  if [[ ! -f "${QUERIES_DIR}/qlpack.yml" && ! -f "${QUERIES_DIR}/codeql-pack.yml" ]]; then
+  if [[ ! -f "${QUERIES_DIR}/qlpack.yml" \
+      && ! -f "${QUERIES_DIR}/codeql-pack.yml" ]]; then
     cat > "${QUERIES_DIR}/qlpack.yml" <<EOF
 name: custom-kernel-queries
 version: 1.0.0
@@ -222,6 +252,16 @@ EOF
 
 #######################################
 # Validates a single decoded query output via pytest data_test.
+# Globals:
+#   BTF_DB_PATH
+#   CODEQL_DB_PATH
+#   KERNEL_SRC_DIR_OPT
+#   LOG_FILE
+#   REPO_ROOT
+#   RUN_DIR
+#   SKIP_TESTS
+#   TEST_CONFIG_OPT
+#   TIMING_FILE
 # Arguments:
 #   $1 - Query filename (e.g. allocs.ql).
 #   $2 - Query stem (e.g. allocs).
@@ -235,11 +275,12 @@ validate_query_output() {
   local decode_time="$4"
 
   if ((SKIP_TESTS)); then
-    echo "${query_name},${query_time},${decode_time},0,SUCCESS,SKIPPED" >> "${TIMING_FILE}"
+    echo "${query_name},${query_time},${decode_time},0,SUCCESS,SKIPPED" \
+      >> "${TIMING_FILE}"
     return 0
   fi
 
-  echo -n "       [3/3] Validating output quality (data_test: ${query_base})... "
+  echo -n "       [3/3] Validating output (data_test: ${query_base})... "
   local test_start=${SECONDS}
   local pytest_args=(
     "${REPO_ROOT}/data_test"
@@ -247,10 +288,18 @@ validate_query_output() {
     "--results-dir" "${RUN_DIR}"
   )
 
-  local db_ker_ver
-  db_ker_ver="$(basename "${CODEQL_DB_PATH}" | sed -nE 's/^linux_codeql_db_v?([0-9]+\.[0-9]+(\.[0-9]+)?(-[0-9.]+)?)$/\1/p')"
+  local db_name db_ker_ver
+  db_name="$(basename "${CODEQL_DB_PATH}")"
+  db_ker_ver="$(
+    echo "${db_name}" \
+      | sed -nE \
+        's/^linux_codeql_db_v?([0-9]+\.[0-9]+(\.[0-9]+)?(-[0-9.]+)?)$/\1/p'
+  )"
   if [[ -z "${db_ker_ver}" ]]; then
-    db_ker_ver="$(basename "${CODEQL_DB_PATH}" | sed -nE 's/.*_v?([0-9]+\.[0-9]+\.[0-9]+(-[0-9.]+)?).*/\1/p')"
+    db_ker_ver="$(
+      echo "${db_name}" \
+        | sed -nE 's/.*_v?([0-9]+\.[0-9]+\.[0-9]+(-[0-9.]+)?).*/\1/p'
+    )"
   fi
   if [[ -n "${db_ker_ver}" ]]; then
     pytest_args+=("--kernel" "${db_ker_ver}")
@@ -270,15 +319,18 @@ validate_query_output() {
 
   local pytest_out
   pytest_out="$(mktemp)"
+  local csv_prefix="${query_name},${query_time},${decode_time}"
   if python3 -m pytest "${pytest_args[@]}" > "${pytest_out}" 2>&1; then
     local test_time=$((SECONDS - test_start))
     cat "${pytest_out}" >> "${LOG_FILE}"
-    if grep -qE "No (quality test implemented|tests collected) for query" "${pytest_out}"; then
+    if grep -qE "No (quality test implemented|tests collected) for query" \
+        "${pytest_out}"; then
       echo "SKIPPED (no test, ${test_time}s)"
-      echo "${query_name},${query_time},${decode_time},${test_time},SUCCESS,SKIPPED_NO_TEST" >> "${TIMING_FILE}"
+      echo "${csv_prefix},${test_time},SUCCESS,SKIPPED_NO_TEST" \
+        >> "${TIMING_FILE}"
     else
       echo "PASS (${test_time}s)"
-      echo "${query_name},${query_time},${decode_time},${test_time},SUCCESS,PASS" >> "${TIMING_FILE}"
+      echo "${csv_prefix},${test_time},SUCCESS,PASS" >> "${TIMING_FILE}"
     fi
     rm -f "${pytest_out}"
   else
@@ -286,7 +338,8 @@ validate_query_output() {
     cat "${pytest_out}" >> "${LOG_FILE}"
     rm -f "${pytest_out}"
     echo "FAIL! (${test_time}s)"
-    echo "${query_name},${query_time},${decode_time},${test_time},SUCCESS,FAILED_VALIDATION" >> "${TIMING_FILE}"
+    echo "${csv_prefix},${test_time},SUCCESS,FAILED_VALIDATION" \
+      >> "${TIMING_FILE}"
     cat >&2 <<EOF
 ==============================================================================
 [!] CRITICAL: Data quality check FAILED for query '${query_name}'!
@@ -301,6 +354,15 @@ EOF
 
 #######################################
 # Executes, decodes, and validates a single .ql file.
+# Globals:
+#   CODEQL_BIN
+#   CODEQL_DB_PATH
+#   CODEQL_SEARCH_PATH
+#   CODEQL_THREADS_OPT
+#   LOG_FILE
+#   RUN_DIR
+#   SCRIPTS_DIR
+#   TIMING_FILE
 # Arguments:
 #   $1 - Path to .ql file.
 #   $2 - CodeQL RAM limit in MB.
@@ -317,8 +379,9 @@ process_query() {
   local decode_time=0
 
   if [[ -s "${bqrs_file}" && -s "${csv_file}" ]]; then
-    if grep -q "^${query_name},.*,SUCCESS,PASS$" "${TIMING_FILE}" 2>/dev/null; then
-      echo "    -> [1-3/3] Reusing validated ${query_name} output in ${RUN_DIR}"
+    if grep -q "^${query_name},.*,SUCCESS,PASS$" "${TIMING_FILE}" \
+        2>/dev/null; then
+      echo "    -> [1-3/3] Reusing validated ${query_name} in ${RUN_DIR}"
       return 0
     fi
     echo "    -> [1/3] Reusing existing ${query_name} output in ${RUN_DIR}"
@@ -342,8 +405,10 @@ process_query() {
       echo "Done (${query_time}s)"
     else
       query_time=$((SECONDS - query_start))
-      echo "${query_name},${query_time},0,0,FAILED_EXECUTION,NONE" >> "${TIMING_FILE}"
-      err "FAILED execution of ${query_name} after ${query_time}s (Check ${LOG_FILE})"
+      echo "${query_name},${query_time},0,0,FAILED_EXECUTION,NONE" \
+        >> "${TIMING_FILE}"
+      err "FAILED execution of ${query_name} after ${query_time}s" \
+        "(Check ${LOG_FILE})"
       exit 1
     fi
 
@@ -357,15 +422,34 @@ process_query() {
       echo "Done (${decode_time}s)"
     else
       decode_time=$((SECONDS - decode_start))
-      echo "${query_name},${query_time},${decode_time},0,FAILED_DECODE,NONE" >> "${TIMING_FILE}"
-      err "FAILED decoding ${bqrs_file} after ${decode_time}s (Check ${LOG_FILE})"
+      local row="${query_name},${query_time},${decode_time},0"
+      echo "${row},FAILED_DECODE,NONE" >> "${TIMING_FILE}"
+      err "FAILED decoding ${bqrs_file} after ${decode_time}s" \
+        "(Check ${LOG_FILE})"
       exit 1
     fi
   fi
 
-  validate_query_output "${query_name}" "${query_base}" "${query_time}" "${decode_time}"
+  validate_query_output \
+    "${query_name}" "${query_base}" "${query_time}" "${decode_time}"
 }
 
+#######################################
+# Entry point: runs selected CodeQL queries, decodes BQRS, and validates data.
+# Globals:
+#   AUTO_UPGRADE_OPT
+#   BASE_OUTPUT_DIR
+#   BTF_DB_PATH
+#   CODEQL_DB_PATH
+#   CODEQL_RAM_OPT
+#   LOG_FILE
+#   QUERIES_DIR
+#   QUERY_FILES
+#   RUN_DIR
+#   TIMING_FILE
+# Arguments:
+#   "$@" - Command-line arguments.
+#######################################
 main() {
   parse_args "$@"
   ensure_codeql_compatible_with_db "${CODEQL_DB_PATH}" "${AUTO_UPGRADE_OPT}"
@@ -384,7 +468,9 @@ main() {
   TIMING_FILE="${RUN_DIR}/timing_summary.csv"
 
   if [[ ! -f "${TIMING_FILE}" ]]; then
-    echo "Query_Name,Query_Time_Seconds,Decode_Time_Seconds,Test_Time_Seconds,Status,Validation" > "${TIMING_FILE}"
+    local header="Query_Name,Query_Time_Seconds,Decode_Time_Seconds,"
+    header+="Test_Time_Seconds,Status,Validation"
+    echo "${header}" > "${TIMING_FILE}"
   fi
 
   local codeql_ram
@@ -393,11 +479,13 @@ main() {
   echo "=========================================="
   echo "[*] Starting Analysis"
   echo "    CodeQL DB: ${CODEQL_DB_PATH}"
-  [[ -n "${BTF_DB_PATH}" ]] && echo "    BTF DB:    ${BTF_DB_PATH}"
+  if [[ -n "${BTF_DB_PATH}" ]]; then
+    echo "    BTF DB:    ${BTF_DB_PATH}"
+  fi
   if ((${#QUERY_FILES[@]} == 1)); then
     echo "    Target:    Single Query ($(basename "${QUERY_FILES[0]}"))"
   else
-    echo "    Target:    Dashboard Queries (${#QUERY_FILES[@]} queries, fail-fast order)"
+    echo "    Target:    Dashboard Queries (${#QUERY_FILES[@]} queries)"
   fi
   echo "    Results:   ${RUN_DIR}"
   echo "=========================================="
@@ -409,9 +497,11 @@ main() {
     process_query "${ql_file}" "${codeql_ram}"
   done
 
+  local total_dur
+  total_dur="$(fmt_duration $((SECONDS - total_start)))"
   echo "=========================================="
   echo "[+] Analysis and Data Quality Validation finished cleanly!"
-  echo "    Total execution time: $(fmt_duration $((SECONDS - total_start)))"
+  echo "    Total execution time: ${total_dur}"
   echo "    Results directory:    ${RUN_DIR}"
   echo "=========================================="
 }

@@ -8,8 +8,10 @@ set -euo pipefail
 # shellcheck source=scripts/lib/common.sh
 source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/lib/common.sh"
 
-readonly UPSTREAM_KERNEL_REPO="https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git"
-readonly CODEQL_CLI_URL="https://github.com/github/codeql-cli-binaries/releases/latest/download/codeql-linux64.zip"
+readonly UPSTREAM_KERNEL_REPO=\
+"https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git"
+readonly CODEQL_CLI_URL=\
+"https://github.com/github/codeql-cli-binaries/releases/latest/download/codeql-linux64.zip"
 
 # Global state populated by parse_args and checkout helpers.
 RAW_VERSION=""
@@ -32,6 +34,8 @@ DB_CREATE_CMD=()
 
 #######################################
 # Prints CLI usage instructions and exits.
+# Outputs:
+#   Writes usage text to stdout.
 #######################################
 usage() {
   cat <<EOF
@@ -74,6 +78,20 @@ EOF
 
 #######################################
 # Parses CLI flags and initializes version globals.
+# Globals:
+#   BASE_VERSION
+#   CODEQL_BIN
+#   CODEQL_RAM_OPT
+#   CODEQL_SEARCH_PATH
+#   CODEQL_THREADS_OPT
+#   CONFIG_FILE
+#   COS_VERSION
+#   DEFCONFIG_TARGET
+#   FORCE_COS_CONFIG
+#   INSTALL_DEPS
+#   RAW_VERSION
+#   SKIP_PREFLIGHT_TESTS
+#   TEST_CONFIG_OPT
 # Arguments:
 #   "$@" - Command-line arguments.
 #######################################
@@ -149,9 +167,15 @@ parse_args() {
   fi
 
   local cfg_modes=0
-  [[ -n "${CONFIG_FILE}" ]] && ((++cfg_modes))
-  [[ -n "${DEFCONFIG_TARGET}" ]] && ((++cfg_modes))
-  ((FORCE_COS_CONFIG)) && ((++cfg_modes))
+  if [[ -n "${CONFIG_FILE}" ]]; then
+    ((++cfg_modes))
+  fi
+  if [[ -n "${DEFCONFIG_TARGET}" ]]; then
+    ((++cfg_modes))
+  fi
+  if ((FORCE_COS_CONFIG)); then
+    ((++cfg_modes))
+  fi
   if ((cfg_modes > 1)); then
     err "--config, --defconfig, and --cos-config are mutually exclusive."
     exit 1
@@ -163,12 +187,20 @@ parse_args() {
   fi
 
   BASE_VERSION="v${RAW_VERSION#v}"
-  COS_VERSION="$(echo "${BASE_VERSION}" | sed -E 's/^v?([0-9]+\.[0-9]+).*/\1/')"
+  COS_VERSION="$(
+    echo "${BASE_VERSION}" | sed -E 's/^v?([0-9]+\.[0-9]+).*/\1/'
+  )"
 }
 
 #######################################
 # Checks host build tools and CodeQL CLI; only invokes sudo apt-get or
 # downloads CodeQL CLI when --install-deps is explicitly passed.
+# Globals:
+#   CODEQL_BIN
+#   CODEQL_CLI_URL
+#   CODEQL_DIR
+#   INSTALL_DEPS
+#   WORKSPACE_DIR
 #######################################
 ensure_dependencies() {
   echo "[*] Step 1: Checking kernel build dependencies..."
@@ -210,7 +242,7 @@ ensure_dependencies() {
       rm -f "${zip_tmp}"
     else
       err "CodeQL CLI not found in PATH or ${CODEQL_DIR}/codeql."
-      err "Install CodeQL CLI, pass --codeql-bin <path>, or pass --install-deps."
+      err "Install CodeQL CLI, pass --codeql-bin, or pass --install-deps."
       exit 1
     fi
   fi
@@ -220,6 +252,13 @@ ensure_dependencies() {
 
 #######################################
 # Resolves and clones the upstream Linux stable repository.
+# Globals:
+#   BASE_VERSION
+#   DB_PATH
+#   KERNEL_DIR
+#   KERNEL_VERSION
+#   UPSTREAM_KERNEL_REPO
+#   WORKSPACE_DIR
 #######################################
 checkout_upstream_kernel() {
   local t_start=${SECONDS}
@@ -230,8 +269,14 @@ checkout_upstream_kernel() {
         "refs/tags/${BASE_VERSION}" &>/dev/null; then
     KERNEL_VERSION="${BASE_VERSION}"
   else
-    KERNEL_VERSION="$(git ls-remote --refs --tags "${UPSTREAM_KERNEL_REPO}" "${BASE_VERSION}.*" \
-      | awk -F/ '{print $3}' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)"
+    KERNEL_VERSION="$(
+      git ls-remote --refs --tags "${UPSTREAM_KERNEL_REPO}" \
+        "${BASE_VERSION}.*" \
+        | awk -F/ '{print $3}' \
+        | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' \
+        | sort -V \
+        | tail -n 1
+    )"
     KERNEL_VERSION="${KERNEL_VERSION:-${BASE_VERSION}}"
   fi
 
@@ -246,14 +291,14 @@ checkout_upstream_kernel() {
 
   echo "[*] Step 3: Downloading Linux kernel (${KERNEL_VERSION})..."
   if [[ -f "${KERNEL_DIR}/.git/objects/info/alternates" ]]; then
-    echo "    Removing non-standalone checkout (had .git/objects/info/alternates): ${KERNEL_DIR}"
+    echo "    Removing non-standalone checkout (alternates): ${KERNEL_DIR}"
     rm -rf "${KERNEL_DIR}"
   fi
   if [[ ! -d "${KERNEL_DIR}" ]]; then
     git clone --depth 1 --branch "${KERNEL_VERSION}" \
       "${UPSTREAM_KERNEL_REPO}" "${KERNEL_DIR}"
   else
-    echo "    Kernel directory already exists at ${KERNEL_DIR}. Skipping clone."
+    echo "    Kernel directory exists at ${KERNEL_DIR}. Skipping clone."
   fi
   echo "    -> Step 3 (Kernel Clone) completed in $((SECONDS - t_start))s"
 }
@@ -261,6 +306,10 @@ checkout_upstream_kernel() {
 #######################################
 # Cleans the checked-out kernel tree and applies universal source-level
 # workarounds required for CodeQL's EDG C frontend on Linux 6.13+.
+# Globals:
+#   CCACHE_DIR
+#   CCACHE_DISABLE
+#   KERNEL_DIR
 #######################################
 prepare_kernel_source() {
   cd "${KERNEL_DIR}"
@@ -273,7 +322,8 @@ prepare_kernel_source() {
 
   # libbpf's Makefile forces -Werror (override CFLAGS += -Werror), and newer
   # clang versions error on warnings in libbpf.c, aborting resolve_btfids.
-  if [[ -f tools/lib/bpf/Makefile ]] && grep -q -- '-Werror' tools/lib/bpf/Makefile; then
+  if [[ -f tools/lib/bpf/Makefile ]] \
+      && grep -q -- '-Werror' tools/lib/bpf/Makefile; then
     sed -i 's/ -Werror//g' tools/lib/bpf/Makefile
   fi
 
@@ -283,15 +333,19 @@ prepare_kernel_source() {
   # all 50 arms into ~54k IR basic blocks, causing multi-hour SSA fixed-point
   # blowups. Replacing the compile-time assertion with (void)(fields) preserves
   # all runtime control and data flow while eliminating the synthetic CFG.
-  if [[ -f include/linux/packing.h ]] && grep -q 'CHECK_PACKED_FIELDS(fields);' include/linux/packing.h; then
-    echo "    Neutralizing CHECK_PACKED_FIELDS(fields) in include/linux/packing.h..."
-    sed -i 's/CHECK_PACKED_FIELDS(fields);/(void)(fields);/g' include/linux/packing.h
+  if [[ -f include/linux/packing.h ]] \
+      && grep -q 'CHECK_PACKED_FIELDS(fields);' include/linux/packing.h; then
+    echo "    Neutralizing CHECK_PACKED_FIELDS in include/linux/packing.h..."
+    sed -i 's/CHECK_PACKED_FIELDS(fields);/(void)(fields);/g' \
+      include/linux/packing.h
   fi
 }
 
 #######################################
 # Clears distro-specific certificate paths from .config so out-of-distro
 # kernel builds do not fail on missing signing keys.
+# Arguments:
+#   None
 #######################################
 clear_distro_cert_keys() {
   if [[ -x scripts/config ]]; then
@@ -321,62 +375,79 @@ enable_btf_kconfig() {
 #######################################
 # Configures the upstream kernel tree according to --config, --defconfig,
 # --cos-config, or the default COS-with-defconfig-fallback policy.
+# Globals:
+#   CONFIG_FILE
+#   CONFIG_SOURCE_DESC
+#   COS_VERSION
+#   DEFCONFIG_TARGET
+#   FORCE_COS_CONFIG
 #######################################
 configure_upstream_kernel() {
   make mrproper
 
+  local make_cc=(LLVM=1 CC="clang -std=gnu11" HOSTCC="clang -std=gnu11")
+
   if [[ -n "${CONFIG_FILE}" ]]; then
-    echo "    Using user-provided kernel config: ${CONFIG_FILE} (curl disabled)"
+    echo "    Using custom kernel config: ${CONFIG_FILE} (curl disabled)"
     cp -f "${CONFIG_FILE}" .config
     clear_distro_cert_keys
-    make LLVM=1 CC="clang -std=gnu11" HOSTCC="clang -std=gnu11" olddefconfig
+    make "${make_cc[@]}" olddefconfig
     if ! grep -q '^CONFIG_DEBUG_INFO_BTF=y' .config; then
-      echo "[!] Warning: CONFIG_DEBUG_INFO_BTF is not enabled in ${CONFIG_FILE}." >&2
-      echo "    Stage 2 BTF extraction (extract_btf.py) requires CONFIG_DEBUG_INFO_BTF=y." >&2
+      warn "CONFIG_DEBUG_INFO_BTF is not enabled in ${CONFIG_FILE}."
+      echo "    Stage 2 BTF extraction requires CONFIG_DEBUG_INFO_BTF=y." >&2
     fi
     CONFIG_SOURCE_DESC="Custom config (${CONFIG_FILE})"
     return 0
   fi
 
   if [[ -n "${DEFCONFIG_TARGET}" ]]; then
-    echo "    Using kernel defconfig target '${DEFCONFIG_TARGET}' + BTF (curl disabled)..."
-    make LLVM=1 CC="clang -std=gnu11" HOSTCC="clang -std=gnu11" "${DEFCONFIG_TARGET}"
+    echo "    Using defconfig '${DEFCONFIG_TARGET}' + BTF (curl disabled)..."
+    make "${make_cc[@]}" "${DEFCONFIG_TARGET}"
     enable_btf_kconfig
     clear_distro_cert_keys
-    make LLVM=1 CC="clang -std=gnu11" HOSTCC="clang -std=gnu11" olddefconfig
+    make "${make_cc[@]}" olddefconfig
     CONFIG_SOURCE_DESC="Upstream ${DEFCONFIG_TARGET} + BTF"
     return 0
   fi
 
-  local config_url="https://cos.googlesource.com/third_party/kernel/+/refs/heads/cos-${COS_VERSION}/arch/x86/configs/lakitu_defconfig?format=TEXT"
+  local cos_base="https://cos.googlesource.com/third_party/kernel/+/refs/heads"
+  local config_url="${cos_base}/cos-${COS_VERSION}/arch/x86/configs/"
+  config_url+="lakitu_defconfig?format=TEXT"
   local http_code="000"
   if command -v curl &>/dev/null; then
-    http_code="$(curl -sL -w "%{http_code}" "${config_url}" -o downloaded_config.b64 || echo "000")"
+    http_code="$(
+      curl -sL -w "%{http_code}" "${config_url}" \
+        -o downloaded_config.b64 || echo "000"
+    )"
   fi
 
   if [[ "${http_code}" == "200" && -s downloaded_config.b64 ]]; then
     echo "    Fetched public COS lakitu_defconfig (cos-${COS_VERSION})."
-    base64 --decode < downloaded_config.b64 > arch/x86/configs/lakitu_defconfig
+    base64 --decode < downloaded_config.b64 \
+      > arch/x86/configs/lakitu_defconfig
     rm -f downloaded_config.b64
-    make LLVM=1 CC="clang -std=gnu11" HOSTCC="clang -std=gnu11" lakitu_defconfig
+    make "${make_cc[@]}" lakitu_defconfig
     clear_distro_cert_keys
-    make LLVM=1 CC="clang -std=gnu11" HOSTCC="clang -std=gnu11" olddefconfig
-    CONFIG_SOURCE_DESC="Upstream Linux Stable + COS lakitu_defconfig (cos-${COS_VERSION})"
+    make "${make_cc[@]}" olddefconfig
+    CONFIG_SOURCE_DESC="Upstream Stable + COS lakitu_defconfig"
+    CONFIG_SOURCE_DESC+=" (cos-${COS_VERSION})"
     return 0
   fi
 
   rm -f downloaded_config.b64
   if ((FORCE_COS_CONFIG)); then
-    err "Failed to download COS lakitu_defconfig from ${config_url} (HTTP ${http_code})."
+    err "Failed to download COS lakitu_defconfig from ${config_url}" \
+      "(HTTP ${http_code})."
     exit 1
   fi
 
-  echo "[!] Warning: COS lakitu_defconfig unavailable for cos-${COS_VERSION} (HTTP ${http_code});" >&2
+  warn "COS lakitu_defconfig unavailable for cos-${COS_VERSION}" \
+    "(HTTP ${http_code});"
   echo "    falling back to upstream defconfig + BTF + BPF_SYSCALL." >&2
-  make LLVM=1 CC="clang -std=gnu11" HOSTCC="clang -std=gnu11" defconfig
+  make "${make_cc[@]}" defconfig
   enable_btf_kconfig "with-bpf"
   clear_distro_cert_keys
-  make LLVM=1 CC="clang -std=gnu11" HOSTCC="clang -std=gnu11" olddefconfig
+  make "${make_cc[@]}" olddefconfig
   CONFIG_SOURCE_DESC="Upstream defconfig + BTF + BPF_SYSCALL (fallback)"
 }
 
@@ -390,6 +461,14 @@ configure_upstream_kernel() {
 #     for EDG, avoiding per-TU error-limit aborts.
 #   - --gnu_version 140000, --error_limit=10000, -Dnonstring=__unused__:
 #     enables modern GNU C extensions and kernel attribute compatibility.
+# Globals:
+#   CODEQL_BIN
+#   CODEQL_RAM_OPT
+#   CODEQL_THREADS_OPT
+#   DB_CREATE_CMD
+#   DB_PATH
+#   KERNEL_DIR
+#   KERNEL_VERSION
 #######################################
 build_codeql_database() {
   local t_start=${SECONDS}
@@ -424,11 +503,19 @@ EOF
     --extractor-option "cpp.frontend_options=-Dnonstring=__unused__"
   )
   "${DB_CREATE_CMD[@]}"
-  echo "    -> Step 5 (codeql database create) completed in $((SECONDS - t_start))s"
+  local elapsed=$((SECONDS - t_start))
+  echo "    -> Step 5 (codeql database create) completed in ${elapsed}s"
 }
 
 #######################################
 # Saves kernel.config and BUILD_INFO.txt inside DB_PATH for archival reuse.
+# Globals:
+#   CODEQL_BIN
+#   CONFIG_SOURCE_DESC
+#   DB_CREATE_CMD
+#   DB_PATH
+#   KERNEL_DIR
+#   KERNEL_VERSION
 #######################################
 write_build_provenance() {
   if [[ -f "${KERNEL_DIR}/.config" ]]; then
@@ -436,10 +523,19 @@ write_build_provenance() {
   fi
 
   local git_sha git_url codeql_ver build_cmd
-  git_sha="$(git -C "${KERNEL_DIR}" rev-parse HEAD 2>/dev/null || echo "unknown")"
-  git_url="$(git -C "${KERNEL_DIR}" config remote.origin.url 2>/dev/null || echo "unknown")"
+  git_sha="$(
+    git -C "${KERNEL_DIR}" rev-parse HEAD 2>/dev/null || echo "unknown"
+  )"
+  git_url="$(
+    git -C "${KERNEL_DIR}" config remote.origin.url 2>/dev/null \
+      || echo "unknown"
+  )"
   codeql_ver="$("${CODEQL_BIN}" --version | head -n 1 || echo "unknown")"
-  build_cmd="$(grep -vE '^(#|set |cd )' "${KERNEL_DIR}/build_wrapper.sh" | tr '\n' ' ' | sed 's/  */ /g' || true)"
+  build_cmd="$(
+    grep -vE '^(#|set |cd )' "${KERNEL_DIR}/build_wrapper.sh" \
+      | tr '\n' ' ' \
+      | sed 's/  */ /g' || true
+  )"
 
   cat > "${DB_PATH}/BUILD_INFO.txt" <<EOF
 ================================================================================
@@ -461,6 +557,22 @@ CodeQL Database Creation Command:
 EOF
 }
 
+#######################################
+# Entry point: checks out, configures, builds, and verifies a kernel CodeQL DB.
+# Globals:
+#   CODEQL_BIN
+#   CODEQL_RAM_OPT
+#   CODEQL_SEARCH_PATH
+#   CODEQL_THREADS_OPT
+#   DB_PATH
+#   KERNEL_DIR
+#   REPO_ROOT
+#   SKIP_PREFLIGHT_TESTS
+#   TEST_CONFIG_OPT
+#   WORKSPACE_DIR
+# Arguments:
+#   "$@" - Command-line arguments.
+#######################################
 main() {
   local start_time=${SECONDS}
   parse_args "$@"
@@ -476,8 +588,11 @@ main() {
   local t_config_start=${SECONDS}
   prepare_kernel_source
   configure_upstream_kernel
-  echo "    -> Step 4 (Kernel Config) completed in $((SECONDS - t_config_start))s"
-  grep -E 'CC_HAS_NAMED_AS|CC_HAS_ASM_INLINE|CC_HAS_TYPEOF_UNQUAL|DEBUG_INFO_BTF' .config || true
+  local cfg_elapsed=$((SECONDS - t_config_start))
+  echo "    -> Step 4 (Kernel Config) completed in ${cfg_elapsed}s"
+  local cfg_re='CC_HAS_NAMED_AS|CC_HAS_ASM_INLINE'
+  cfg_re+='|CC_HAS_TYPEOF_UNQUAL|DEBUG_INFO_BTF'
+  grep -E "${cfg_re}" .config || true
 
   build_codeql_database
   write_build_provenance
@@ -485,9 +600,10 @@ main() {
   echo "[+] Success! CodeQL database created at ${DB_PATH}"
   echo "    Total build time: $(fmt_duration $((SECONDS - start_time)))"
 
-  if ((!SKIP_PREFLIGHT_TESTS)) && [[ -f "${REPO_ROOT}/codeql_db_test/test_codeql_db.py" ]]; then
+  if ((!SKIP_PREFLIGHT_TESTS)) \
+      && [[ -f "${REPO_ROOT}/codeql_db_test/test_codeql_db.py" ]]; then
     echo ""
-    echo "[*] Step 6: Running codeql_db_test Pre-Flight CodeQL Database Quality Verification..."
+    echo "[*] Step 6: Running codeql_db_test pre-flight verification..."
     local pytest_args=(
       "${REPO_ROOT}/codeql_db_test"
       -v

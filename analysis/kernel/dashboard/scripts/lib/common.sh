@@ -58,7 +58,18 @@ err() {
 }
 
 #######################################
-# Prints a formatted duration string (e.g. "1h 05m 12s (3912s)" or "5m 02s (302s)").
+# Prints a formatted warning message to stderr.
+# Arguments:
+#   Warning message strings.
+# Outputs:
+#   Writes warning message to stderr.
+#######################################
+warn() {
+  echo "[!] Warning: $*" >&2
+}
+
+#######################################
+# Prints a formatted duration string (e.g., "1h 05m 12s (3912s)").
 # Arguments:
 #   $1 - Duration in seconds.
 # Outputs:
@@ -71,7 +82,8 @@ fmt_duration() {
   local seconds=$((total_seconds % 60))
 
   if ((hours > 0)); then
-    printf "%dh %02dm %02ds (%ds)" "${hours}" "${minutes}" "${seconds}" "${total_seconds}"
+    printf "%dh %02dm %02ds (%ds)" \
+      "${hours}" "${minutes}" "${seconds}" "${total_seconds}"
   else
     printf "%dm %02ds (%ds)" "${minutes}" "${seconds}" "${total_seconds}"
   fi
@@ -90,7 +102,10 @@ default_codeql_ram_mb() {
     return 0
   fi
   local total_mem_mb
-  total_mem_mb="$(awk '/MemTotal/ {print int($2 / 1024)}' /proc/meminfo 2>/dev/null || echo 16384)"
+  total_mem_mb="$(
+    awk '/MemTotal/ {print int($2 / 1024)}' /proc/meminfo 2>/dev/null \
+      || echo 16384
+  )"
   local ram_mb=$((total_mem_mb * 80 / 100))
   if ((ram_mb < 8192)); then
     ram_mb=8192
@@ -140,6 +155,12 @@ resolve_codeql_bin() {
 
 #######################################
 # Backwards-compatible wrapper ensuring CODEQL_BIN is resolved and on PATH.
+# Globals:
+#   CODEQL_BIN
+#   CODEQL_DIR
+#   PATH
+# Returns:
+#   0 if codeql is found, exits with 1 otherwise.
 #######################################
 ensure_codeql_in_path() {
   resolve_codeql_bin
@@ -173,30 +194,38 @@ ensure_codeql_compatible_with_db() {
 
   local db_ver local_ver newest
   db_ver="$(awk '/cliVersion:/ {print $2; exit}' "${db_yml}" | tr -d '"\r')"
-  local_ver="$("${CODEQL_BIN}" version --format=terse 2>/dev/null || echo "0.0.0")"
+  local_ver="$(
+    "${CODEQL_BIN}" version --format=terse 2>/dev/null || echo "0.0.0"
+  )"
   if [[ -z "${db_ver}" || "${db_ver}" == "${local_ver}" ]]; then
     return 0
   fi
 
-  newest="$(printf '%s\n%s\n' "${local_ver}" "${db_ver}" | sort -V | tail -n 1)"
+  newest="$(
+    printf '%s\n%s\n' "${local_ver}" "${db_ver}" | sort -V | tail -n 1
+  )"
   if [[ "${newest}" != "${db_ver}" ]]; then
     return 0
   fi
 
   if ((!auto_upgrade)); then
-    echo "[!] Warning: CodeQL DB was built with CLI ${db_ver}, but local CLI is ${local_ver}." >&2
-    echo "    Upgrade CodeQL CLI, pass --codeql-bin <path>, or pass --auto-upgrade-codeql." >&2
+    warn "CodeQL DB uses CLI ${db_ver}, but local CLI is ${local_ver}."
+    echo "    Upgrade CodeQL CLI, pass --codeql-bin <path>," >&2
+    echo "    or pass --auto-upgrade-codeql." >&2
     return 0
   fi
 
-  echo "[*] CodeQL DB uses CLI ${db_ver} (local is ${local_ver}); upgrading ${CODEQL_DIR}..."
+  echo "[*] CodeQL DB uses CLI ${db_ver} (local is ${local_ver});"
+  echo "    upgrading ${CODEQL_DIR}..."
   local base_url="https://github.com/github/codeql-cli-binaries/releases"
   local zip_tmp="${WORKSPACE_DIR}/codeql-linux64-${db_ver}.zip"
   local stage_dir="${CODEQL_DIR}.new"
   rm -rf "${stage_dir}" "${zip_tmp}"
   mkdir -p "${stage_dir}"
-  if ! wget -qO "${zip_tmp}" "${base_url}/download/v${db_ver}/codeql-linux64.zip"; then
-    wget -qO "${zip_tmp}" "${base_url}/latest/download/codeql-linux64.zip"
+  if ! wget -qO "${zip_tmp}" \
+      "${base_url}/download/v${db_ver}/codeql-linux64.zip"; then
+    wget -qO "${zip_tmp}" \
+      "${base_url}/latest/download/codeql-linux64.zip"
   fi
   unzip -q "${zip_tmp}" -d "${stage_dir}"
   rm -f "${zip_tmp}"
@@ -232,7 +261,8 @@ resolve_codeql_db() {
   local clean_ver="${1#v}"
   local exact_dir="${WORKSPACE_DIR}/linux_codeql_db_v${clean_ver}"
 
-  if [[ -d "${exact_dir}/db-cpp" || -f "${exact_dir}/codeql-database.yml" ]]; then
+  if [[ -d "${exact_dir}/db-cpp" \
+      || -f "${exact_dir}/codeql-database.yml" ]]; then
     echo "${exact_dir}"
     return 0
   fi
@@ -240,11 +270,14 @@ resolve_codeql_db() {
   local pattern="linux_codeql_db_v${clean_ver}*"
   local matched
   matched="$(
-    find "${WORKSPACE_DIR}" -maxdepth 1 -type d -name "${pattern}" 2>/dev/null \
+    find "${WORKSPACE_DIR}" -maxdepth 1 -type d -name "${pattern}" \
+      2>/dev/null \
       | sort -V \
       | tail -n 1 || true
   )"
-  if [[ -n "${matched}" && (-d "${matched}/db-cpp" || -f "${matched}/codeql-database.yml") ]]; then
+  if [[ -n "${matched}" \
+      && (-d "${matched}/db-cpp" \
+        || -f "${matched}/codeql-database.yml") ]]; then
     echo "${matched}"
     return 0
   fi
@@ -252,7 +285,7 @@ resolve_codeql_db() {
 }
 
 #######################################
-# Resolves the local Linux kernel git repository path for a given kernel version.
+# Resolves the local Linux kernel git repository path for a kernel version.
 # Globals:
 #   WORKSPACE_DIR
 # Arguments:

@@ -9,6 +9,8 @@ set -euo pipefail
 source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/lib/common.sh"
 
 readonly QUERIES_DIR="${REPO_ROOT}/queries"
+BANNER="$(printf '=%.0s' {1..78})"
+readonly BANNER
 
 INPUT_PATH=""
 OUTPUT_PATH=""
@@ -16,32 +18,45 @@ SKIP_EXISTING=0
 
 #######################################
 # Prints CLI usage instructions and exits.
+# Globals:
+#   QUERIES_DIR
+# Outputs:
+#   Writes usage text to stdout.
 #######################################
 usage() {
   cat <<EOF
-==============================================================================
-Usage: $0 [--input <dir_or_bqrs_file>] [--output <path>] [--codeql-bin <path>] [--skip-existing]
+${BANNER}
+Usage: $0 [--input <dir_or_bqrs_file>] [--output <path>]
+          [--codeql-bin <path>] [--skip-existing]
 
 Description:
   Decodes CodeQL .bqrs files into .csv files using 'codeql bqrs decode'.
 
 Arguments:
-  --input, --bqrs <path>  Directory containing .bqrs files, OR a single .bqrs file.
-                          Defaults to the latest '${QUERIES_DIR}/results/run_*'.
+  --input, --bqrs <path>  Directory of .bqrs files, OR a single .bqrs file.
+                          Defaults to latest '${QUERIES_DIR}/results/run_*'.
   --output, -o <path>     (Optional) Output directory or file path.
   --codeql-bin <path>     (Optional) Explicit path to codeql CLI binary.
-  --skip-existing         (Optional) Skip decoding if a non-empty .csv exists.
+  --skip-existing         (Optional) Skip if a non-empty .csv already exists.
 
 Examples:
   $0 --input queries/results/run_20260916_120000
   $0 --input queries/results/run_20260916_120000/allocs.bqrs
-==============================================================================
+${BANNER}
 EOF
   exit 1
 }
 
 #######################################
-# Parses command-line options.
+# Parses command-line options into global configuration variables.
+# Globals:
+#   CODEQL_BIN
+#   INPUT_PATH
+#   OUTPUT_PATH
+#   QUERIES_DIR
+#   SKIP_EXISTING
+# Arguments:
+#   "$@" - Command-line arguments.
 #######################################
 parse_args() {
   while (($# > 0)); do
@@ -75,10 +90,14 @@ parse_args() {
   if [[ -z "${INPUT_PATH}" ]]; then
     local results_base="${QUERIES_DIR}/results"
     if [[ -d "${results_base}" ]]; then
-      INPUT_PATH="$(find "${results_base}" -maxdepth 1 -type d -name "run_*" | sort | tail -n 1 || true)"
+      INPUT_PATH="$(
+        find "${results_base}" -maxdepth 1 -type d -name "run_*" \
+          | sort \
+          | tail -n 1 || true
+      )"
     fi
     if [[ -z "${INPUT_PATH}" ]]; then
-      err "No --input specified and no 'run_*' directories found in ${results_base}."
+      err "No --input specified and no 'run_*' directories in ${results_base}."
       usage
     fi
   fi
@@ -91,6 +110,9 @@ parse_args() {
 
 #######################################
 # Decodes a single BQRS file to CSV.
+# Globals:
+#   CODEQL_BIN
+#   SKIP_EXISTING
 # Arguments:
 #   $1 - Path to input .bqrs file.
 #   $2 - Destination directory or file path (optional).
@@ -100,8 +122,9 @@ parse_args() {
 decode_single_bqrs() {
   local bqrs_file="$1"
   local dest_path="${2:-}"
-  local stem
+  local stem bqrs_base out_base
   stem="$(basename "${bqrs_file}" .bqrs)"
+  bqrs_base="$(basename "${bqrs_file}")"
 
   local out_file
   if [[ -z "${dest_path}" ]]; then
@@ -111,14 +134,15 @@ decode_single_bqrs() {
   else
     out_file="${dest_path}"
   fi
+  out_base="$(basename "${out_file}")"
   mkdir -p "$(dirname "${out_file}")"
 
   if ((SKIP_EXISTING)) && [[ -s "${out_file}" ]]; then
-    echo "    -> Skipping $(basename "${bqrs_file}") (CSV already exists: $(basename "${out_file}"))"
+    echo "    -> Skipping ${bqrs_base} (CSV already exists: ${out_base})"
     return 0
   fi
 
-  echo -n "    -> Decoding $(basename "${bqrs_file}") to $(basename "${out_file}")... "
+  echo -n "    -> Decoding ${bqrs_base} to ${out_base}... "
   local start_t=${SECONDS}
 
   if "${CODEQL_BIN}" bqrs decode "${bqrs_file}" \
@@ -132,6 +156,18 @@ decode_single_bqrs() {
   return 1
 }
 
+#######################################
+# Entry point: decodes a single BQRS file or all dashboard BQRS files in a dir.
+# Globals:
+#   BANNER
+#   DASHBOARD_QUERY_STEMS
+#   INPUT_PATH
+#   OUTPUT_PATH
+# Arguments:
+#   "$@" - Command-line arguments.
+# Returns:
+#   0 if all decodes succeeded, 1 otherwise.
+#######################################
 main() {
   parse_args "$@"
   resolve_codeql_bin
@@ -154,9 +190,9 @@ main() {
     out_dir="${OUTPUT_PATH:-${in_dir}}"
     mkdir -p "${out_dir}"
 
-    echo "=============================================================================="
+    echo "${BANNER}"
     echo "[*] Decoding Dashboard BQRS Results in ${in_dir}"
-    echo "=============================================================================="
+    echo "${BANNER}"
 
     local stem bqrs_path
     for stem in "${DASHBOARD_QUERY_STEMS[@]}"; do
@@ -171,13 +207,15 @@ main() {
     done
 
     if ((success_count == 0 && fail_count == 0)); then
-      echo "[!] Warning: No Dashboard .bqrs files were found in ${in_dir}."
+      warn "No Dashboard .bqrs files were found in ${in_dir}."
     fi
   fi
 
-  echo "=============================================================================="
-  echo "[+] Decoding Complete! (${success_count} succeeded, ${fail_count} failed in $((SECONDS - total_start))s)"
-  echo "=============================================================================="
+  local elapsed=$((SECONDS - total_start))
+  echo "${BANNER}"
+  echo "[+] Decoding Complete! (${success_count} succeeded," \
+    "${fail_count} failed in ${elapsed}s)"
+  echo "${BANNER}"
   ((fail_count == 0))
 }
 
