@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import unittest
 from unittest import mock
+from urllib import request as urllib_request
 
 from data.syzkaller_coverage import syzkaller_coverage as sk
 
@@ -442,6 +443,118 @@ class TestSyzkallerCoverage(unittest.TestCase):
                     ("net/socket.c", 2, 0),
                 },
             )
+
+    def test_sk_cov_url_or_file_allows_valid_sources(self):
+        """Verify local files, file:/// paths, and allowlisted HTTPS URLs."""
+        with tempfile.NamedTemporaryFile(
+            "w", suffix=".jsonl", delete=False, encoding="utf-8"
+        ) as f:
+            f.write("{}\n")
+            local_path = f.name
+
+        try:
+            self.assertEqual(sk.sk_cov_url_or_file(local_path), local_path)
+            self.assertEqual(
+                sk.sk_cov_url_or_file(f"file://{local_path}"), local_path
+            )
+        finally:
+            if os.path.exists(local_path):
+                os.remove(local_path)
+
+        valid_urls = [
+            "https://syzkaller.appspot.com/text?tag=Coverage&x=1",
+            "https://syzkaller.appspot.com:443/cover/report.html",
+            "https://storage.googleapis.com/syzkaller/cover/report.html",
+            "https://storage.googleapis.com/syzbot-assets/abc/report.jsonl.gz",
+        ]
+        for url in valid_urls:
+            with self.subTest(url=url):
+                self.assertEqual(sk.sk_cov_url_or_file(url), url)
+
+    def test_sk_cov_url_or_file_rejects_disallowed_urls(self):
+        """Verify non-HTTPS schemes, untrusted hosts, and path traversals."""
+        invalid_urls = [
+            "http://syzkaller.appspot.com/cover",
+            "ftp://syzkaller.appspot.com/cover",
+            "data:text/plain,syzkaller",
+            "file://localhost/etc/passwd",
+            "file://evil/syzkaller",
+            "https://169.254.169.254/syzkaller",
+            "https://syzkaller.evil.com/cover",
+            "https://syzkaller.appspot.com.evil.com/cover",
+            "https://storage.googleapis.com/other-bucket/syzkaller.html",
+            "https://storage.googleapis.com/syzkaller/../other-bucket/x",
+            "https://storage.googleapis.com/syzkaller/%2e%2e/other-bucket/x",
+            "https://storage.googleapis.com/syzkaller\\..\\other/x",
+            "https://user:pass@syzkaller.appspot.com/cover",
+            "https://syzkaller.appspot.com:8443/cover",
+            "https://syzkaller.appspot.com/cover\r\nX-Test: 1",
+        ]
+        for url in invalid_urls:
+            with self.subTest(url=url):
+                with self.assertRaises(ValueError):
+                    sk.sk_cov_url_or_file(url)
+
+    def test_fetch_syzkaller_url_hardening_and_redirects(self):
+        """Verify HTTPS-only opener, timeout, and redirect allowlist checks."""
+        opener = sk.build_https_opener()
+        handler_types = {type(h) for h in opener.handlers}
+        self.assertIn(urllib_request.HTTPSHandler, handler_types)
+        self.assertIn(sk.ValidatedRedirectHandler, handler_types)
+        self.assertNotIn(urllib_request.HTTPHandler, handler_types)
+        self.assertNotIn(urllib_request.FTPHandler, handler_types)
+        self.assertNotIn(urllib_request.FileHandler, handler_types)
+        self.assertNotIn(urllib_request.DataHandler, handler_types)
+
+        # Direct call to get_sk_cov_data rejects disallowed URLs.
+        with self.assertRaises(ValueError):
+            sk.get_sk_cov_data(None, ["https://169.254.169.254/syzkaller"])
+        with self.assertRaises(ValueError):
+            sk.get_sk_cov_data(None, ["file:///etc/passwd"])
+
+        # Timeout is forwarded to opener.open.
+        mock_response = mock.MagicMock()
+        mock_response.__enter__.return_value.read.return_value = b"payload"
+        mock_opener = mock.MagicMock()
+        mock_opener.open.return_value = mock_response
+        target_url = "https://storage.googleapis.com/syzkaller/cover.html"
+        with mock.patch.object(
+            sk, "build_https_opener", return_value=mock_opener
+        ):
+            self.assertEqual(sk.fetch_syzkaller_url(target_url), b"payload")
+            mock_opener.open.assert_called_once_with(
+                target_url, timeout=sk.URL_FETCH_TIMEOUT_SEC
+            )
+
+        # Redirect handler allows trusted targets and blocks untrusted ones.
+        redirect_handler = sk.ValidatedRedirectHandler()
+        orig_req = urllib_request.Request(
+            "https://syzkaller.appspot.com/cover"
+        )
+        allowed_targets = [
+            "/cover/latest.html",
+            "https://storage.googleapis.com/syzbot-assets/abc/cov.html",
+        ]
+        for newurl in allowed_targets:
+            with self.subTest(allowed_redirect=newurl):
+                next_req = redirect_handler.redirect_request(
+                    orig_req, None, 302, "Found", {}, newurl
+                )
+                self.assertIsNotNone(next_req)
+
+        blocked_targets = [
+            "http://syzkaller.appspot.com/cover",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://evil.example/syzkaller",
+            "https://storage.googleapis.com/private-bucket/cov.html",
+            "file:///etc/passwd",
+        ]
+        for newurl in blocked_targets:
+            with self.subTest(blocked_redirect=newurl):
+                with self.assertRaises(ValueError):
+                    redirect_handler.redirect_request(
+                        orig_req, None, 302, "Found", {}, newurl
+                    )
 
 
 if __name__ == "__main__":

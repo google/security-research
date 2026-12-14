@@ -18,8 +18,15 @@ import os
 import re
 import subprocess
 from typing import Optional
-from urllib.parse import urlparse
-from urllib.request import urlopen
+from urllib.parse import unquote, urljoin, urlparse
+from urllib.request import (
+    HTTPDefaultErrorHandler,
+    HTTPErrorProcessor,
+    HTTPRedirectHandler,
+    HTTPSHandler,
+    OpenerDirector,
+    UnknownHandler,
+)
 
 from lxml import etree
 
@@ -30,6 +37,84 @@ GIT = resolve_cli_tool("GIT_BIN", ("git",), "/usr/bin/git")
 
 _ETREE_HTML_PARSER = getattr(etree, "HTMLParser")
 _ETREE_PARSE = getattr(etree, "parse")
+
+_ALLOWED_SYZKALLER_HOSTS = frozenset({"syzkaller.appspot.com"})
+_ALLOWED_GCS_HOST = "storage.googleapis.com"
+_ALLOWED_GCS_PATH_PREFIXES = ("/syzkaller/", "/syzbot-assets/")
+URL_FETCH_TIMEOUT_SEC = 60
+
+
+class ValidatedRedirectHandler(HTTPRedirectHandler):
+    """Re-validates every HTTP redirect target against the URL allowlist."""
+
+    # pylint: disable=too-many-arguments,too-many-positional-arguments
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        resolved = urljoin(req.full_url, newurl)
+        if not is_allowed_syzkaller_url(resolved):
+            raise ValueError(
+                f"Blocked redirect to disallowed URL: {resolved}"
+            )
+        return super().redirect_request(req, fp, code, msg, headers, resolved)
+
+
+def build_https_opener() -> OpenerDirector:
+    """Builds a urllib opener restricted to HTTPS with validated redirects."""
+    opener = OpenerDirector()
+    for handler in (
+        HTTPSHandler(),
+        ValidatedRedirectHandler(),
+        HTTPDefaultErrorHandler(),
+        HTTPErrorProcessor(),
+        UnknownHandler(),
+    ):
+        opener.add_handler(handler)
+    return opener
+
+
+def _is_allowed_gcs_path(path: str) -> bool:
+    """Returns True if a GCS URL path stays within allowlisted prefixes."""
+    decoded = unquote(path)
+    if (
+        ".." in path.split("/")
+        or ".." in decoded.split("/")
+        or "\\" in decoded
+    ):
+        return False
+    return any(
+        path.startswith(prefix) and decoded.startswith(prefix)
+        for prefix in _ALLOWED_GCS_PATH_PREFIXES
+    )
+
+
+def is_allowed_syzkaller_url(url: str) -> bool:
+    """Returns True only for HTTPS URLs on allowlisted Syzkaller hosts."""
+    if not url or any(ch.isspace() or ord(ch) < 0x20 for ch in url):
+        return False
+    result = urlparse(url)
+    try:
+        port = result.port
+    except ValueError:
+        return False
+    if (
+        result.scheme != "https"
+        or result.username is not None
+        or result.password is not None
+        or port not in (None, 443)
+    ):
+        return False
+    host = (result.hostname or "").lower()
+    if host in _ALLOWED_SYZKALLER_HOSTS:
+        return True
+    return host == _ALLOWED_GCS_HOST and _is_allowed_gcs_path(result.path)
+
+
+def fetch_syzkaller_url(url: str) -> bytes:
+    """Downloads an allowlisted HTTPS Syzkaller URL with validated redirects."""
+    if not is_allowed_syzkaller_url(url):
+        raise ValueError(f"Disallowed syzkaller URL: {url}")
+    opener = build_https_opener()
+    with opener.open(url, timeout=URL_FETCH_TIMEOUT_SEC) as response:
+        return response.read()
 
 
 @dataclass(frozen=True)
@@ -50,16 +135,11 @@ def sk_cov_url_or_file(source: str) -> str:
     if os.path.isfile(expanded) and os.access(expanded, os.R_OK):
         return expanded
     result = urlparse(source)
-    if (
-        result.scheme == "file"
-        and os.path.isfile(result.path)
-        and os.access(result.path, os.R_OK)
-    ):
-        return source
-    is_syz_domain = any(
-        kw in (result.path + result.netloc) for kw in ("syzbot", "syzkaller")
-    )
-    if result.scheme and result.netloc and is_syz_domain:
+    if result.scheme == "file" and not result.netloc:
+        local_path = unquote(result.path)
+        if os.path.isfile(local_path) and os.access(local_path, os.R_OK):
+            return local_path
+    if is_allowed_syzkaller_url(source):
         return source
     logging.critical(
         "File not found or unreadable, and not a valid syzbot/syzkaller"
@@ -210,8 +290,7 @@ def get_sk_cov_data(save_file: str, sk_cov_sources: list) -> dict:
         else:
             logging.info("Getting data from URL %s", source)
             is_url = True
-            with urlopen(source) as response:
-                data = response.read()
+            data = fetch_syzkaller_url(source)
         if is_gzipped(data):
             logging.info("Decompressing gzip data...")
             data = gzip.decompress(data)
