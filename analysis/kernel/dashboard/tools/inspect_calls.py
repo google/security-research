@@ -484,7 +484,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
 
 def _run_struct_mode(args: argparse.Namespace) -> None:
     """Execute forward ops-struct slot inspection mode."""
-    if not verify_db_and_indexes(args):
+    if verify_db_and_indexes(args):
         return
     try:
         payload = inspect_ops_slot(
@@ -494,7 +494,6 @@ def _run_struct_mode(args: argparse.Namespace) -> None:
             file_path=args.file,
             syzkaller_db=args.syzkaller_db,
             include_gates=not args.no_gates,
-            limit=0 if args.all else args.limit,
             verbose=args.verbose,
         )
     except (FileNotFoundError, ValueError, sqlite3.Error, OSError) as exc:
@@ -502,7 +501,7 @@ def _run_struct_mode(args: argparse.Namespace) -> None:
     if args.format == "json":
         print(json.dumps(payload, indent=2))
     else:
-        print(format_ops_text(payload))
+        print(format_ops_text(payload, limit=args.limit, show_all=args.all))
 
 
 def main() -> None:

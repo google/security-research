@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Unit tests for tools/inspect_calls.py."""
 
+import contextlib
+import io
 import json
 import os
 import sqlite3
@@ -768,19 +770,121 @@ class TestInspectCallsOpsIntegration(BaseToolsTestCase):
             slot["callbacks"][0]["acquisition_gates"][0]["cap_str"],
         )
 
-        with patch(
-            "sys.argv",
-            [
-                "inspect_calls.py",
-                "--db",
-                self.db_path,
-                "--struct",
-                "file_operations",
-                "--field",
-                "read",
-            ],
+        buf = io.StringIO()
+        with (
+            patch(
+                "sys.argv",
+                [
+                    "inspect_calls.py",
+                    "--db",
+                    self.db_path,
+                    "--struct",
+                    "file_operations",
+                    "--field",
+                    "read",
+                ],
+            ),
+            contextlib.redirect_stdout(buf),
         ):
             inspect_calls.main()
+        out = buf.getvalue()
+        self.assertIn(
+            "INDIRECT DISPATCH (OPS) INSPECTOR: file_operations.read", out
+        )
+        self.assertIn("msr_read", out)
+        self.assertIn("CAP_SYS_RAWIO", out)
+
+        # Verify --limit and --all are forwarded to format_ops_text.
+        buf_limited = io.StringIO()
+        with (
+            patch(
+                "sys.argv",
+                [
+                    "inspect_calls.py",
+                    "--db",
+                    self.db_path,
+                    "--struct",
+                    "file_operations",
+                    "--field",
+                    "read",
+                    "--limit",
+                    "0",
+                ],
+            ),
+            contextlib.redirect_stdout(buf_limited),
+        ):
+            inspect_calls.main()
+        self.assertNotIn("msr_read", buf_limited.getvalue())
+
+        buf_all = io.StringIO()
+        with (
+            patch(
+                "sys.argv",
+                [
+                    "inspect_calls.py",
+                    "--db",
+                    self.db_path,
+                    "--struct",
+                    "file_operations",
+                    "--field",
+                    "read",
+                    "--limit",
+                    "0",
+                    "--all",
+                ],
+            ),
+            contextlib.redirect_stdout(buf_all),
+        ):
+            inspect_calls.main()
+        self.assertIn("msr_read", buf_all.getvalue())
+        self.assertNotIn("more callback(s)", buf_all.getvalue())
+
+        # Verify --format json emits valid JSON payload.
+        buf_json = io.StringIO()
+        with (
+            patch(
+                "sys.argv",
+                [
+                    "inspect_calls.py",
+                    "--db",
+                    self.db_path,
+                    "--struct",
+                    "file_operations",
+                    "--field",
+                    "read",
+                    "--format",
+                    "json",
+                ],
+            ),
+            contextlib.redirect_stdout(buf_json),
+        ):
+            inspect_calls.main()
+        parsed = json.loads(buf_json.getvalue())
+        self.assertEqual(parsed["slot_count"], 1)
+        self.assertEqual(
+            parsed["slots"][0]["callbacks"][0]["target"], "msr_read"
+        )
+
+        # Verify --ensure-indexes exits early before inspecting slots.
+        buf_idx = io.StringIO()
+        with (
+            patch(
+                "sys.argv",
+                [
+                    "inspect_calls.py",
+                    "--db",
+                    self.db_path,
+                    "--struct",
+                    "file_operations",
+                    "--ensure-indexes",
+                ],
+            ),
+            contextlib.redirect_stdout(buf_idx),
+        ):
+            inspect_calls.main()
+        idx_out = buf_idx.getvalue()
+        self.assertIn("Indexes verified successfully.", idx_out)
+        self.assertNotIn("INDIRECT DISPATCH (OPS) INSPECTOR", idx_out)
 
 
 if __name__ == "__main__":
