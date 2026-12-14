@@ -40,10 +40,16 @@ class TestValidationHelpers(unittest.TestCase):
             target = os.path.join(tmpdir, "output.db")
             self.assertEqual(can_create_file(target), target)
 
-        rel_name = "relative_output.db"
-        self.assertEqual(
-            can_create_file(rel_name), os.path.join(os.getcwd(), rel_name)
-        )
+            rel_name = "relative_output.db"
+            prev_cwd = os.getcwd()
+            os.chdir(tmpdir)
+            try:
+                self.assertEqual(
+                    can_create_file(rel_name),
+                    os.path.join(os.getcwd(), rel_name),
+                )
+            finally:
+                os.chdir(prev_cwd)
 
         with self.assertRaises(ValueError):
             can_create_file("/nonexistent_directory_xyz_987/output.db")

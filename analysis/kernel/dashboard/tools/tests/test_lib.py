@@ -5,6 +5,7 @@ import argparse
 import io
 import os
 import sqlite3
+import unittest
 from unittest.mock import patch
 
 from tools.lib import callgraph, metadata, privilege
@@ -696,3 +697,7 @@ class TestLibPrivilege(BaseToolsTestCase):
             privilege.format_capability("capable", "34"),
             "capable(CAP_SYSLOG)",
         )
+
+
+if __name__ == "__main__":
+    unittest.main()
