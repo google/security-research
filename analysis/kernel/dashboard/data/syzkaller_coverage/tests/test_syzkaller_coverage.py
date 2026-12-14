@@ -589,6 +589,19 @@ class TestSyzkallerCoverage(unittest.TestCase):
             if os.path.exists(secret_path):
                 os.remove(secret_path)
 
+    def test_ensure_commit_rejects_option_injection(self):
+        """Verify leading-dash/whitespace refs and non-hex SHAs are rejected."""
+        for bad_ref in ("", "--output=/tmp/pwn", "-n", "HEAD\n--evil", "a b"):
+            with self.subTest(bad_ref=bad_ref):
+                with self.assertRaises(ValueError):
+                    sk.ensure_commit_in_repo("/repo", bad_ref)
+
+        with mock.patch.object(
+            subprocess, "check_output", return_value=b"--not-a-sha\n"
+        ):
+            with self.assertRaises(ValueError):
+                sk.ensure_commit_in_repo("/repo", "HEAD")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -185,19 +185,34 @@ def count_file_lines(filepath: str) -> int:
         return 2
 
 
+def _is_within_root(repo_real: str, candidate: str) -> bool:
+    """Returns True if candidate resolves to an existing file under root."""
+    cand_real = os.path.realpath(candidate)
+    try:
+        common = os.path.commonpath([repo_real, cand_real])
+    except ValueError:
+        return False
+    return (
+        common == repo_real
+        and cand_real != repo_real
+        and os.path.isfile(cand_real)
+    )
+
+
 def _resolve_c_file_path(
     repo_root: str, current_dir: str, c_rel: str
 ) -> Optional[str]:
     """Resolves a Makefile `.c` path relative to `current_dir` or Kbuild."""
+    repo_real = os.path.realpath(repo_root)
     cand = os.path.normpath(os.path.join(current_dir, c_rel))
-    if os.path.isfile(cand) and cand.startswith(repo_root + os.sep):
+    if _is_within_root(repo_real, cand):
         return cand
     if "/" in c_rel:
         c_dir, c_base = os.path.split(c_rel)
-        cand_inc = os.path.join(current_dir, c_base)
+        cand_inc = os.path.normpath(os.path.join(current_dir, c_base))
         if current_dir.replace("\\", "/").endswith(
             "/" + c_dir
-        ) and os.path.isfile(cand_inc):
+        ) and _is_within_root(repo_real, cand_inc):
             return cand_inc
     return None
 

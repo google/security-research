@@ -411,7 +411,7 @@ def get_html_syzk_cov(html_data: str) -> list:
 
 def get_html_path(html_data: str) -> list:
     """Extracts file IDs and kernel file paths from an HTML coverage report."""
-    html_parser = _ETREE_HTML_PARSER()
+    html_parser = _ETREE_HTML_PARSER(no_network=True)
     tree = _ETREE_PARSE(StringIO(html_data), html_parser)
     a_tag_list = tree.xpath(
         './/a[@id and @href and contains(@onclick,"onFileClick")]'
@@ -553,23 +553,26 @@ def extract_cov_commit(sources: list, sources_dict: dict) -> str:
 
 def ensure_commit_in_repo(repo_dir: str, commit: str) -> str:
     """Ensures that the given commit or tag exists in repo_dir."""
+    if (
+        not commit
+        or commit.startswith("-")
+        or any(ch.isspace() or ord(ch) < 0x20 for ch in commit)
+    ):
+        raise ValueError(f"Invalid git commit or tag reference: {commit!r}")
+    rev_cmd = [
+        GIT,
+        "-C",
+        repo_dir,
+        "rev-parse",
+        "--verify",
+        f"{commit}^{{commit}}",
+    ]
     try:
         sha = (
-            subprocess.check_output(
-                [
-                    GIT,
-                    "-C",
-                    repo_dir,
-                    "rev-parse",
-                    "--verify",
-                    f"{commit}^{{commit}}",
-                ],
-                stderr=subprocess.DEVNULL,
-            )
+            subprocess.check_output(rev_cmd, stderr=subprocess.DEVNULL)
             .decode("utf-8")
             .strip()
         )
-        return sha
     except subprocess.CalledProcessError as exc:
         is_shallow = (
             subprocess.check_output(
@@ -579,32 +582,24 @@ def ensure_commit_in_repo(repo_dir: str, commit: str) -> str:
             .strip()
             == "true"
         )
-        if is_shallow:
-            logging.info(
-                "Commit '%s' not found in shallow repo %s; "
-                "running 'git fetch --unshallow'...",
-                commit,
-                repo_dir,
-            )
-            subprocess.run(
-                [GIT, "-C", repo_dir, "fetch", "--unshallow"], check=True
-            )
-            sha = (
-                subprocess.check_output([
-                    GIT,
-                    "-C",
-                    repo_dir,
-                    "rev-parse",
-                    "--verify",
-                    f"{commit}^{{commit}}",
-                ])
-                .decode("utf-8")
-                .strip()
-            )
-            return sha
-        raise ValueError(
-            f"Commit or tag '{commit}' not found in git repository: {repo_dir}"
-        ) from exc
+        if not is_shallow:
+            raise ValueError(
+                f"Commit or tag '{commit}' not found in git repository:"
+                f" {repo_dir}"
+            ) from exc
+        logging.info(
+            "Commit '%s' not found in shallow repo %s; "
+            "running 'git fetch --unshallow'...",
+            commit,
+            repo_dir,
+        )
+        subprocess.run(
+            [GIT, "-C", repo_dir, "fetch", "--unshallow"], check=True
+        )
+        sha = subprocess.check_output(rev_cmd).decode("utf-8").strip()
+    if not re.fullmatch(r"[0-9a-fA-F]{7,40}", sha):
+        raise ValueError(f"Unexpected git commit SHA output: {sha!r}")
+    return sha
 
 
 def parse_git_diff_u0(diff_text: str) -> dict:
@@ -768,9 +763,17 @@ def remap_coverage_data(
         target_sha[:12],
     )
     file_changes = parse_git_diff_u0(
-        subprocess.check_output(
-            [GIT, "-C", repo_dir, "diff", "-U0", "-M", cov_sha, target_sha]
-        ).decode("utf-8", errors="replace")
+        subprocess.check_output([
+            GIT,
+            "-C",
+            repo_dir,
+            "diff",
+            "-U0",
+            "-M",
+            cov_sha,
+            target_sha,
+            "--",
+        ]).decode("utf-8", errors="replace")
     )
     if not file_changes:
         logging.info(

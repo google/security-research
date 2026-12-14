@@ -225,6 +225,8 @@ def infer_repo_dir(
         m = _DB_VERSION_RE.search(db_path)
         if m:
             ver = m.group(1)
+            if ".." in ver or "/" in ver or "\\" in ver:
+                ver = ""
             repo_root = os.path.abspath(
                 os.path.join(os.path.dirname(__file__), "..", "..")
             )
@@ -234,11 +236,21 @@ def infer_repo_dir(
                 os.path.join(repo_root, "kernel_codeql_workspace"),
             ]
             for ws in ws_candidates:
-                if not ws:
+                if not ws or not ver:
                     continue
-                candidate = os.path.join(ws, f"linux_v{ver}")
-                if os.path.isdir(candidate):
-                    return candidate
+                ws_real = os.path.realpath(ws)
+                candidate = os.path.realpath(
+                    os.path.join(ws_real, f"linux_v{ver}")
+                )
+                try:
+                    if (
+                        os.path.commonpath([ws_real, candidate]) == ws_real
+                        and candidate != ws_real
+                        and os.path.isdir(candidate)
+                    ):
+                        return candidate
+                except ValueError:
+                    continue
     env_src = os.environ.get("KERNEL_SRC_DIR", "")
     if env_src and os.path.isdir(env_src):
         return env_src

@@ -267,6 +267,23 @@ menuconfig KVM_VFIO
             self.assertEqual(cfg_count, 1)
             self.assertEqual(sym_count, 2)
 
+    def test_collect_makefile_configs_rejects_escaping_symlink(self):
+        """Verify Makefile .c resolution ignores symlinks outside repo_root."""
+        with tempfile.TemporaryDirectory() as parent_dir:
+            repo = os.path.join(parent_dir, "repo")
+            os.makedirs(os.path.join(repo, "net"), exist_ok=True)
+            outside = os.path.join(parent_dir, "outside.c")
+            with open(outside, "w", encoding="utf-8") as fh:
+                fh.write("int secret;\n")
+            os.symlink(outside, os.path.join(repo, "net", "escape.c"))
+            with open(
+                os.path.join(repo, "net", "Makefile"), "w", encoding="utf-8"
+            ) as fh:
+                fh.write("obj-$(CONFIG_TEST_ESCAPE) += escape.o\n")
+
+            records = kconfig_dump.collect_makefile_configs(repo)
+            self.assertEqual(records, [])
+
 
 if __name__ == "__main__":
     unittest.main()

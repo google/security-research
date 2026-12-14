@@ -463,6 +463,25 @@ class TestMain(unittest.TestCase):
             for row in rows:
                 self.assertEqual(row[5], "")
 
+    @patch("subprocess.Popen")
+    def test_run_parallel_git_log_filters_unsafe_locations(self, mock_popen):
+        """Test run_parallel_git_log rejects unsafe or out-of-repo specs."""
+        with tempfile.TemporaryDirectory() as parent_dir:
+            repo_dir = os.path.join(parent_dir, "repo")
+            os.makedirs(repo_dir)
+            outside = os.path.join(parent_dir, "outside.c")
+            with open(outside, "w", encoding="utf-8") as f:
+                f.write("int x;\n")
+            unsafe_locs = [
+                ("f1", "../outside.c", 1, 1),
+                ("f2", "-flag.c", 1, 1),
+                ("f3", "bad%H.c", 1, 1),
+                ("f4", "bad,comma.c", 1, 1),
+            ]
+            with self.assertRaises(ValueError):
+                git_log_dump.run_parallel_git_log(repo_dir, unsafe_locs, 1)
+            mock_popen.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

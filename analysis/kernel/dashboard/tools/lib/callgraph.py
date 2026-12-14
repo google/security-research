@@ -103,8 +103,8 @@ def column_exists(
     """Check whether column_name exists on table_name in SQLite."""
     if not table_exists(cur, table_name):
         return False
-    cur.execute(f"PRAGMA table_info({table_name})")
-    return any(row[1] == column_name for row in cur.fetchall())
+    cur.execute("SELECT name FROM pragma_table_info(?)", (table_name,))
+    return any(row[0] == column_name for row in cur.fetchall())
 
 
 def _norm_idx_spec(sql_or_spec: str) -> str:

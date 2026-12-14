@@ -78,7 +78,8 @@ def _read_elf_sections(
 ) -> str:
     """Returns decoded `readelf -S` section header output for `filename`."""
     readelf_path = readelf_bin or READELF
-    return subprocess.check_output([readelf_path, "-S", filename]).decode(
+    abs_path = os.path.abspath(filename)
+    return subprocess.check_output([readelf_path, "-S", abs_path]).decode(
         "utf-8"
     )
 
@@ -106,26 +107,24 @@ def inspect_vmlinux(
         ValueError: If the file is unreadable, not ELF64, or lacks BTF/DWARF.
     """
     can_read_file(filename)
-    base_dir, file_name = os.path.split(filename)
-    if not base_dir:
-        base_dir = os.getcwd()
+    abs_filename = os.path.abspath(filename)
 
     readelf_path = readelf_bin or READELF
-    header_out = subprocess.check_output([readelf_path, "-h", filename])
+    header_out = subprocess.check_output([readelf_path, "-h", abs_filename])
     if "ELF64" not in header_out.decode("utf-8"):
-        logging.critical("Ooops! Not an ELF64 file: %s", filename)
-        raise ValueError(f"Not an ELF64 file: {filename}")
+        logging.critical("Ooops! Not an ELF64 file: %s", abs_filename)
+        raise ValueError(f"Not an ELF64 file: {abs_filename}")
 
-    sections_out = _read_elf_sections(filename, readelf_bin=readelf_path)
+    sections_out = _read_elf_sections(abs_filename, readelf_bin=readelf_path)
     has_btf = ".BTF" in sections_out
     if not has_btf and "debug" not in sections_out:
         logging.critical(
             "The binary provided isn't compiled with BTF or debug data: %s",
-            filename,
+            abs_filename,
         )
-        raise ValueError(f"Missing BTF/debug sections in: {filename}")
+        raise ValueError(f"Missing BTF/debug sections in: {abs_filename}")
 
-    return os.path.join(base_dir, file_name), has_btf
+    return abs_filename, has_btf
 
 
 def vmlinux(filename: str, readelf_bin: Optional[str] = None) -> str:
@@ -145,6 +144,7 @@ def dump_btf_json(
     """Dumps BTF data from vmlinux as JSON via bpftool or Pahole."""
     bpftool_path = bpftool_bin or BPFTOOL
     pahole_path = pahole_bin or PAHOLE
+    vmlinux_path = os.path.abspath(vmlinux_path)
     embedded_btf = (
         has_btf_section(vmlinux_path, readelf_bin=readelf_bin)
         if has_btf is None

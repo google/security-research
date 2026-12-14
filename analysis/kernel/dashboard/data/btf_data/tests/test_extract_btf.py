@@ -674,6 +674,31 @@ class TestExtractBTF(unittest.TestCase):
         for expected in ["page", "offset", "len", "flags"]:
             self.assertIn(expected, [f["name"] for f in pipe_fields])
 
+    def test_inspect_vmlinux_normalizes_leading_dash_filename(self):
+        """Verify relative leading-dash filenames are normalized to abspath."""
+        orig_cwd = os.getcwd()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dash_file = os.path.join(tmpdir, "-vmlinux")
+            with open(dash_file, "wb") as f:
+                f.write(b"\x7fELF")
+            os.chdir(tmpdir)
+            try:
+                with patch.object(
+                    extract_btf.subprocess,
+                    "check_output",
+                    side_effect=[
+                        b"ELF64",
+                        b"Section Headers: [17] .BTF PROGBITS",
+                    ],
+                ) as mock_out:
+                    validated, has_btf = extract_btf.inspect_vmlinux("-vmlinux")
+                self.assertTrue(has_btf)
+                self.assertEqual(validated, os.path.abspath("-vmlinux"))
+                for call in mock_out.call_args_list:
+                    self.assertTrue(os.path.isabs(call.args[0][-1]))
+            finally:
+                os.chdir(orig_cwd)
+
 
 if __name__ == "__main__":
     unittest.main()
