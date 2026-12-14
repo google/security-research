@@ -76,7 +76,7 @@ class TestSyzkallerCoverage(unittest.TestCase):
         try:
             sources_dict = sk.get_sk_cov_data(None, [plain_path])
             marker = sources_dict[plain_path]
-            self.assertTrue(marker.startswith("__STREAM_FILE__:"))
+            self.assertEqual(marker, sk.StreamFileSource(plain_path))
             path_list, cov_list, prog_list = sk.get_json_data(marker)
             self.assertEqual(len(path_list), 1)
             self.assertEqual(path_list[0][1], "fs/open.c")
@@ -97,7 +97,7 @@ class TestSyzkallerCoverage(unittest.TestCase):
             self.assertTrue(sk.is_gzipped_file(gz_path))
             sources_dict = sk.get_sk_cov_data(None, [gz_path])
             marker = sources_dict[gz_path]
-            self.assertTrue(marker.startswith("__STREAM_FILE__:"))
+            self.assertEqual(marker, sk.StreamFileSource(gz_path))
             path_list, cov_list, prog_list = sk.get_json_data(marker)
             self.assertEqual(len(path_list), 1)
             self.assertEqual(path_list[0][1], "fs/open.c")
@@ -555,6 +555,39 @@ class TestSyzkallerCoverage(unittest.TestCase):
                     redirect_handler.redirect_request(
                         orig_req, None, 302, "Found", {}, newurl
                     )
+
+    def test_inband_stream_file_prefix_not_opened(self):
+        """Verify string payloads cannot trigger local file streaming."""
+        with tempfile.NamedTemporaryFile(
+            "w", suffix=".jsonl", delete=False, encoding="utf-8"
+        ) as f:
+            f.write(
+                '{"kernel_commit": '
+                '"2f0c1cf72f4682178506f513bbf015e591b1aa4a", '
+                '"program": "openat(0x0)", "coverage": []}\n'
+            )
+            secret_path = f.name
+
+        try:
+            crafted = f"__STREAM_FILE__:{secret_path}"
+            self.assertFalse(sk.is_json_source("report.html", crafted))
+            self.assertIsNone(
+                sk.extract_cov_commit(["report.html"], {"report.html": crafted})
+            )
+            with self.assertRaises(json.JSONDecodeError):
+                sk.get_json_data(crafted)
+
+            # Legitimate StreamFileSource still works for commit extraction.
+            self.assertEqual(
+                sk.extract_cov_commit(
+                    [secret_path],
+                    {secret_path: sk.StreamFileSource(secret_path)},
+                ),
+                "2f0c1cf72f4682178506f513bbf015e591b1aa4a",
+            )
+        finally:
+            if os.path.exists(secret_path):
+                os.remove(secret_path)
 
 
 if __name__ == "__main__":

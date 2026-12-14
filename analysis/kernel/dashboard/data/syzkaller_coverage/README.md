@@ -10,7 +10,7 @@
 Input Sources (HTML / JSON / JSONL / *.gz / URLs)
   │
   ├─► get_sk_cov_data()
-  │     ├── Local JSON/JSONL(.gz) ──► "__STREAM_FILE__:<path>" (Zero-RAM streaming)
+  │     ├── Local JSON/JSONL(.gz) ──► StreamFileSource(<path>) (Zero-RAM streaming)
   │     └── HTML / URLs (.gz)     ──► Decompress & decode string
   │
   ├─► get_all_data()
@@ -62,7 +62,7 @@ ioctl$bar(r0, 0x1234, 0x0)
 ## 3. How Streaming JSON / JSONL (`.gz`) Exports Are Converted
 
 Syzbot's raw coverage exports (`.jsonl` or `.jsonl.gz`) can exceed several gigabytes. Instead of reading the entire file into memory:
-1. `get_sk_cov_data()` tags local JSON/JSONL files with a lightweight marker `"__STREAM_FILE__:<filepath>"`.
+1. `get_sk_cov_data()` wraps local JSON/JSONL files in a typed `StreamFileSource(path)` handle.
 2. `_iter_json_records()` opens the plain or gzipped file lazily and yields one parsed JSON object per line (or streams a top-level JSON array `[...]`).
 3. For each record, `get_json_data()` assigns a sequential `prog_id` and expands basic-block line spans (`from_line..to_line`) into individual covered lines:
 

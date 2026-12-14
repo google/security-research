@@ -17,7 +17,7 @@ import logging
 import os
 import re
 import subprocess
-from typing import Optional
+from typing import Optional, Union
 from urllib.parse import unquote, urljoin, urlparse
 from urllib.request import (
     HTTPDefaultErrorHandler,
@@ -118,6 +118,13 @@ def fetch_syzkaller_url(url: str) -> bytes:
 
 
 @dataclass(frozen=True)
+class StreamFileSource:
+    """Represents a local JSON/JSONL file streamed directly from disk."""
+
+    path: str
+
+
+@dataclass(frozen=True)
 class RemapConfig:
     """Configuration for git-diff line remapping of coverage data."""
 
@@ -178,9 +185,11 @@ def _read_file_head(filepath: str, size: int = 16384) -> str:
         return ""
 
 
-def is_json_source(source: str, text_data: str) -> bool:
+def is_json_source(
+    source: str, text_data: Union[str, StreamFileSource]
+) -> bool:
     """Checks if a source is JSON or JSONL based on extension or prefix."""
-    if text_data.startswith("__STREAM_FILE__:"):
+    if isinstance(text_data, StreamFileSource):
         return True
     lower_src = source.lower()
     if any(
@@ -208,10 +217,10 @@ def _stream_json_handle(f):
         yield json.loads(stripped)
 
 
-def _iter_json_records(data_str: str):
-    """Yields JSON records from a string or a streamed local file marker."""
-    if data_str.startswith("__STREAM_FILE__:"):
-        filepath = data_str[len("__STREAM_FILE__:") :]
+def _iter_json_records(data_src: Union[str, StreamFileSource]):
+    """Yields JSON records from a string or a streamed local file source."""
+    if isinstance(data_src, StreamFileSource):
+        filepath = data_src.path
         if is_gzipped_file(filepath):
             with gzip.open(
                 filepath, "rt", encoding="utf-8", errors="replace"
@@ -221,11 +230,11 @@ def _iter_json_records(data_str: str):
             with open(filepath, "r", encoding="utf-8", errors="replace") as f:
                 yield from _stream_json_handle(f)
     else:
-        stripped = data_str.lstrip()
+        stripped = data_src.lstrip()
         if stripped.startswith("["):
-            yield from json.loads(data_str)
+            yield from json.loads(data_src)
         else:
-            for line in data_str.splitlines():
+            for line in data_src.splitlines():
                 if line.strip():
                     yield json.loads(line)
 
@@ -242,12 +251,14 @@ def _extract_cov_lines_from_item(cov_item: dict) -> list[int]:
     return lines
 
 
-def get_json_data(data_str: str) -> tuple[list, list, list]:
+def get_json_data(
+    data_src: Union[str, StreamFileSource],
+) -> tuple[list, list, list]:
     """Parses JSON/JSONL coverage report data into path, cov, and prog lists."""
     path_dict = {}
     prog_list = []
     cov_set = set()
-    for prog_id, record in enumerate(_iter_json_records(data_str)):
+    for prog_id, record in enumerate(_iter_json_records(data_src)):
         prog_code = record.get("program", "").strip()
         if not prog_code:
             continue
@@ -282,7 +293,7 @@ def get_sk_cov_data(save_file: str, sk_cov_sources: list) -> dict:
                     "Streaming local JSON/JSONL file %s without loading RAM",
                     source,
                 )
-                out[source] = f"__STREAM_FILE__:{source}"
+                out[source] = StreamFileSource(source)
                 continue
             logging.info("Getting data from local file %s", source)
             with open(source, mode="rb") as file:
@@ -526,8 +537,8 @@ def extract_cov_commit(sources: list, sources_dict: dict) -> str:
             return m.group(1)
 
     for _, data in sources_dict.items():
-        if data.startswith("__STREAM_FILE__:"):
-            head = _read_file_head(data[len("__STREAM_FILE__:") :])
+        if isinstance(data, StreamFileSource):
+            head = _read_file_head(data.path)
         else:
             head = data[:16384]
 
