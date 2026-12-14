@@ -206,6 +206,30 @@ class TestFetchBodyUnit(ExtendedToolsTestCase):
         self.assertTrue(any(s["is_focus_line"] for s in snippet))
         self.assertEqual([s["line"] for s in snippet], [208, 209, 210])
 
+    def test_read_disk_lines_rejects_path_traversal(self) -> None:
+        """Verify read_disk_lines rejects .. escapes and escaping symlinks."""
+        outside_file = os.path.join(self.tmp_dir, "outside_secret.txt")
+        with open(outside_file, "w", encoding="utf-8") as f:
+            f.write("SECRET_LINE\n")
+        escaping_link = os.path.join(self.repo_dir, "escape_link.c")
+        os.symlink(outside_file, escaping_link)
+
+        self.assertIsNotNone(
+            source.read_disk_lines(self.repo_dir, "arch/x86/kernel/msr.c")
+        )
+        self.assertIsNone(
+            source.read_disk_lines(self.repo_dir, "../outside_secret.txt")
+        )
+        self.assertIsNone(
+            source.read_disk_lines(
+                self.repo_dir, "arch/../../../outside_secret.txt"
+            )
+        )
+        self.assertIsNone(
+            source.read_disk_lines(self.repo_dir, "escape_link.c")
+        )
+        self.assertIsNone(source.read_disk_lines(self.repo_dir, "."))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -30,6 +30,26 @@ from tools.lib.metadata import (
 _STOP_SCAN_RE = re.compile(r"[;{}]\s*$|^#")
 
 
+def resolve_repo_file(repo_dir: str, file_path: str) -> Optional[str]:
+    """Resolve file_path inside repo_dir, rejecting path traversal."""
+    if not repo_dir or not file_path or not os.path.isdir(repo_dir):
+        return None
+    clean_f = clean_file_path(file_path)
+    if not clean_f:
+        return None
+    repo_real = os.path.realpath(repo_dir)
+    target_real = os.path.realpath(os.path.join(repo_real, clean_f))
+    try:
+        if (
+            os.path.commonpath([repo_real, target_real]) != repo_real
+            or target_real == repo_real
+        ):
+            return None
+    except ValueError:
+        return None
+    return target_real if os.path.isfile(target_real) else None
+
+
 def _lookup_entry_root_kind(
     conn: sqlite3.Connection, function_name: str
 ) -> Optional[str]:
@@ -106,24 +126,23 @@ def detect_span_lines(
     """Return sig_start_line, body_start_line, and end_line for fn_row."""
     fn_name, fpath, s_line, e_line = fn_row
     clean_f = clean_file_path(fpath)
-    if repo_dir:
-        full_p = os.path.join(repo_dir, clean_f)
-        if os.path.isfile(full_p):
-            try:
-                with open(full_p, "r", encoding="utf-8", errors="replace") as f:
-                    lines = f.read().splitlines()
-                sig_start = _scan_upward_sig_start(lines, fn_name, s_line)
-                snippet = "\n".join(
-                    lines[sig_start - 1 : min(e_line, sig_start + 12)]
-                )
-                body_start = find_brace_line_in_text(snippet, sig_start)
-                return {
-                    "sig_start_line": sig_start,
-                    "body_start_line": body_start,
-                    "end_line": e_line,
-                }
-            except OSError:
-                pass
+    full_p = resolve_repo_file(repo_dir, clean_f) if repo_dir else None
+    if full_p:
+        try:
+            with open(full_p, "r", encoding="utf-8", errors="replace") as f:
+                lines = f.read().splitlines()
+            sig_start = _scan_upward_sig_start(lines, fn_name, s_line)
+            snippet = "\n".join(
+                lines[sig_start - 1 : min(e_line, sig_start + 12)]
+            )
+            body_start = find_brace_line_in_text(snippet, sig_start)
+            return {
+                "sig_start_line": sig_start,
+                "body_start_line": body_start,
+                "end_line": e_line,
+            }
+        except OSError:
+            pass
 
     gmeta = get_git_log_metadata(
         conn, fn_name, clean_f, (s_line, e_line), include_data=True
@@ -368,8 +387,8 @@ def scan_repo_for_uncompiled_definition(
     )
     if file_filter:
         clean_f = clean_file_path(file_filter)
-        full_p = os.path.join(repo_dir, clean_f)
-        if os.path.isfile(full_p):
+        full_p = resolve_repo_file(repo_dir, clean_f)
+        if full_p:
             hits: List[Tuple[str, int]] = []
             try:
                 with open(full_p, "r", encoding="utf-8", errors="replace") as f:

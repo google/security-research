@@ -441,6 +441,28 @@ class TestMain(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 git_log_dump.main()
 
+    def test_parse_git_log_records_rejects_path_traversal(self):
+        """Test _build_file_records refuses files outside repo_folder."""
+        with tempfile.TemporaryDirectory() as parent_dir:
+            repo_dir = os.path.join(parent_dir, "repo")
+            os.makedirs(repo_dir)
+            outside = os.path.join(parent_dir, "outside.c")
+            with open(outside, "w", encoding="utf-8") as f:
+                f.write("SECRET_DATA\n")
+            os.symlink(outside, os.path.join(repo_dir, "escape.c"))
+
+            rows = git_log_dump.parse_git_log_records(
+                repo_dir,
+                [
+                    "1,1:../outside.c,1680000000,deadbeef",
+                    f"1,1:{outside},1680000000,deadbeef",
+                    "1,1:escape.c,1680000000,deadbeef",
+                ],
+            )
+            self.assertEqual(len(rows), 3)
+            for row in rows:
+                self.assertEqual(row[5], "")
+
 
 if __name__ == "__main__":
     unittest.main()

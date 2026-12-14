@@ -309,6 +309,33 @@ class TestLocateFunctionUnit(ExtendedToolsTestCase):
             ],
         )
 
+    def test_repo_path_traversal_rejected(self) -> None:
+        """Verify locator helpers never read files outside repo_dir."""
+        repo_dir = os.path.join(self.tmp_dir, "confined_repo")
+        os.makedirs(repo_dir, exist_ok=True)
+        outside = os.path.join(self.tmp_dir, "outside.c")
+        with open(outside, "w", encoding="utf-8") as f:
+            f.write("static int secret_fn(void)\n{\n    return 0;\n}\n")
+
+        # detect_span_lines must ignore ../outside.c and fall back to fn_row.
+        span = locator.detect_span_lines(
+            self.conn,
+            ("secret_fn", "../outside.c", 2, 4),
+            repo_dir=repo_dir,
+        )
+        self.assertEqual(span["sig_start_line"], 2)
+
+        # scan_repo_for_uncompiled_definition must not open ../outside.c.
+        with patch.object(
+            subprocess,
+            "run",
+            return_value=subprocess.CompletedProcess([], 1, "", ""),
+        ):
+            hits = locator.scan_repo_for_uncompiled_definition(
+                repo_dir, "secret_fn", file_filter="../outside.c"
+            )
+        self.assertEqual(hits, [])
+
 
 if __name__ == "__main__":
     unittest.main()

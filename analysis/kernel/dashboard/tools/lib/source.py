@@ -2,7 +2,6 @@
 """Atomic function-body and source-window fetching and annotation utilities."""
 
 from collections import defaultdict
-import os
 import sqlite3
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -16,7 +15,7 @@ from tools.lib.callgraph import (
     query_span_outgoing_calls,
     table_exists,
 )
-from tools.lib.locator import _scan_upward_sig_start
+from tools.lib.locator import _scan_upward_sig_start, resolve_repo_file
 from tools.lib.metadata import (
     format_ambiguous_symbol_error,
     get_git_log_metadata,
@@ -28,10 +27,8 @@ from tools.lib.privilege import LINUX_UAPI_CAPABILITIES, format_capability
 
 def read_disk_lines(repo_dir: str, file_path: str) -> Optional[List[str]]:
     """Read source file lines from repo_dir if the file exists on disk."""
-    if not repo_dir or not os.path.isdir(repo_dir):
-        return None
-    full_p = os.path.join(repo_dir, clean_file_path(file_path))
-    if not os.path.isfile(full_p):
+    full_p = resolve_repo_file(repo_dir, file_path)
+    if not full_p:
         return None
     try:
         with open(full_p, "r", encoding="utf-8", errors="replace") as f:

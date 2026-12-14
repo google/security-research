@@ -370,6 +370,21 @@ def _parse_raw_log_entries(
     return entries_by_file
 
 
+def _resolve_repo_file(repo_folder: str, file_path: str) -> Optional[str]:
+    """Resolves file_path inside repo_folder, rejecting path escapes."""
+    if not repo_folder or not file_path or os.path.isabs(file_path):
+        return None
+    base_dir = os.path.realpath(repo_folder)
+    candidate = os.path.realpath(os.path.join(base_dir, file_path))
+    try:
+        common = os.path.commonpath([base_dir, candidate])
+    except ValueError:
+        return None
+    if common != base_dir or candidate == base_dir:
+        return None
+    return candidate if os.path.isfile(candidate) else None
+
+
 def _build_file_records(
     repo_folder: str,
     file_path: str,
@@ -377,8 +392,8 @@ def _build_file_records(
     fn_by_loc: dict[tuple[str, int, int], str],
 ) -> list[tuple[int, int, str, int, str, str, str]]:
     """Reads `file_path` once and returns SQLite row tuples for its entries."""
-    full_path = os.path.join(repo_folder, file_path)
-    if os.path.isfile(full_path):
+    full_path = _resolve_repo_file(repo_folder, file_path)
+    if full_path:
         with open(full_path, "r", encoding="utf-8", errors="ignore") as fh:
             file_lines = fh.readlines()
     else:
