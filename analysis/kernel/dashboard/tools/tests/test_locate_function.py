@@ -4,6 +4,7 @@
 import io
 import json
 import os
+import subprocess
 import unittest
 from unittest.mock import patch
 
@@ -278,6 +279,35 @@ class TestLocateFunctionUnit(ExtendedToolsTestCase):
         self.assertIn("AMBIGUOUS_SYMBOL", err_msg)
         self.assertIn("drivers/net/a.c", err_msg)
         self.assertIn("drivers/usb/b.c", err_msg)
+
+    def test_scan_repo_grep_guards_options_and_metacharacters(self) -> None:
+        """Verify git grep uses -F -e and rg fallback uses -e and --."""
+        recorded_cmds = []
+
+        def fake_run(cmd, **_kwargs):
+            recorded_cmds.append(cmd)
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")
+
+        with patch.object(subprocess, "run", side_effect=fake_run):
+            locator.scan_repo_for_uncompiled_definition(
+                self.tmp_dir, "-foo.*bar"
+            )
+
+        self.assertEqual(len(recorded_cmds), 2)
+        self.assertEqual(
+            recorded_cmds[0],
+            [
+                "git", "-C", self.tmp_dir, "grep", "-n", "-F", "-e",
+                "-foo.*bar(", "--", "*.[ch]",
+            ],
+        )
+        self.assertEqual(
+            recorded_cmds[1],
+            [
+                "rg", "-n", "--no-heading", "-g", "*.[ch]", "-e",
+                r"\b\-foo\.\*bar\s*\(", "--", self.tmp_dir,
+            ],
+        )
 
 
 if __name__ == "__main__":

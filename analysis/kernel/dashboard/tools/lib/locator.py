@@ -323,6 +323,8 @@ def _run_repo_grep(repo_dir: str, name: str) -> str:
             repo_dir,
             "grep",
             "-n",
+            "-F",
+            "-e",
             f"{name}(",
             "--",
             "*.[ch]",
@@ -333,7 +335,9 @@ def _run_repo_grep(repo_dir: str, name: str) -> str:
             "--no-heading",
             "-g",
             "*.[ch]",
+            "-e",
             rf"\b{re.escape(name)}\s*\(",
+            "--",
             repo_dir,
         ],
     ]
