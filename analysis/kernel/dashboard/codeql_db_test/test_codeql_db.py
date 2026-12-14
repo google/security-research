@@ -48,6 +48,46 @@ def _evaluate(
         )
 
 
+def _get_core_stats(
+    by_scope: Dict[str, Dict[str, str]],
+) -> Tuple[int, int, float]:
+    """Compute compiled, extracted, and percentage rate for core folders."""
+    core_dirs = ["mm", "kernel", "security"]
+    comp_core = sum(
+        int(by_scope.get(s, {}).get("compiledCFiles", 0)) for s in core_dirs
+    )
+    extr_core = sum(
+        int(by_scope.get(s, {}).get("extractedCFiles", 0)) for s in core_dirs
+    )
+    rate_core = (extr_core / max(comp_core, 1)) * 100.0
+    return comp_core, extr_core, rate_core
+
+
+def _corruption_status(count: int, warn_limit: int) -> str:
+    """Return PASS/WARN/FAIL for AST corruption counts."""
+    if count == 0:
+        return "PASS"
+    if warn_limit > 0 and count <= warn_limit:
+        return "WARN"
+    return "FAIL"
+
+
+def _extract_cql_sizes(
+    codeql_query_results: Dict[str, List[Dict[str, str]]],
+) -> Dict[str, int]:
+    """Extract dictionary mapping struct_name to max byte size in CodeQL."""
+    cql_sizes: Dict[str, int] = {}
+    for row in codeql_query_results.get("btf_struct_sizes", []):
+        name = row.get("struct_name", "")
+        try:
+            size = int(row.get("codeql_size", 0))
+        except ValueError:
+            size = 0
+        if name and size > 0:
+            cql_sizes[name] = max(cql_sizes.get(name, 0), size)
+    return cql_sizes
+
+
 # =============================================================================
 # Domain 1: Extractor & Build-Tracer Log Forensics
 # =============================================================================
@@ -207,22 +247,6 @@ class TestDomain2ExtractionCompleteness:
 
     DOMAIN = "2. Intrinsic Compilation-to-Extraction Completeness"
 
-    @staticmethod
-    def _get_core_stats(
-        by_scope: Dict[str, Dict[str, str]],
-    ) -> Tuple[int, int, float]:
-        """Compute compiled, extracted, and percentage rate for core folders."""
-        core_dirs = ["mm", "kernel", "security"]
-        comp_core = sum(
-            int(by_scope.get(s, {}).get("compiledCFiles", 0)) for s in core_dirs
-        )
-        extr_core = sum(
-            int(by_scope.get(s, {}).get("extractedCFiles", 0))
-            for s in core_dirs
-        )
-        rate_core = (extr_core / max(comp_core, 1)) * 100.0
-        return comp_core, extr_core, rate_core
-
     def test_2_1_global_compiled_c_extraction_rate(
         self, codeql_query_results: Dict[str, List[Dict[str, str]]]
     ) -> None:
@@ -265,7 +289,7 @@ class TestDomain2ExtractionCompleteness:
             r["scope"]: r
             for r in codeql_query_results.get("extraction_coverage", [])
         }
-        comp_core, extr_core, rate_core = self._get_core_stats(by_scope)
+        comp_core, extr_core, rate_core = _get_core_stats(by_scope)
 
         status = (
             "PASS"
@@ -292,7 +316,7 @@ class TestDomain2ExtractionCompleteness:
             r["scope"]: r
             for r in codeql_query_results.get("extraction_coverage", [])
         }
-        _, _, rate_core = self._get_core_stats(by_scope)
+        _, _, rate_core = _get_core_stats(by_scope)
 
         fs_row = by_scope.get("fs", {})
         comp_fs = int(fs_row.get("compiledCFiles", 0))
@@ -329,7 +353,7 @@ class TestDomain2ExtractionCompleteness:
             r["scope"]: r
             for r in codeql_query_results.get("extraction_coverage", [])
         }
-        _, _, rate_core = self._get_core_stats(by_scope)
+        _, _, rate_core = _get_core_stats(by_scope)
 
         net_row = by_scope.get("net", {})
         comp_net = int(net_row.get("compiledCFiles", 0))
@@ -451,15 +475,6 @@ class TestDomain3AstAndControlFlowIntegrity:
             ),
         )
 
-    @staticmethod
-    def _corruption_status(count: int, warn_limit: int) -> str:
-        """Return PASS/WARN/FAIL for AST corruption counts."""
-        if count == 0:
-            return "PASS"
-        if warn_limit > 0 and count <= warn_limit:
-            return "WARN"
-        return "FAIL"
-
     def test_3_3_branch_condition_ast_corruption(
         self,
         codeql_query_results: Dict[str, List[Dict[str, str]]],
@@ -472,7 +487,7 @@ class TestDomain3AstAndControlFlowIntegrity:
             row.get("conditionErrorExprs", row.get("corruptedBranches", 0))
         )
         warn_limit = int(test_config.get("ast_corruption_warn_limit", 0))
-        status = self._corruption_status(corr_branch, warn_limit)
+        status = _corruption_status(corr_branch, warn_limit)
         _evaluate(
             self.DOMAIN,
             "Branch Condition AST Corruption (`IfStmt` / `Loop` conditions)",
@@ -497,7 +512,7 @@ class TestDomain3AstAndControlFlowIntegrity:
             row.get("callArgErrorExprs", row.get("corruptedCalls", 0))
         )
         warn_limit = int(test_config.get("ast_corruption_warn_limit", 0))
-        status = self._corruption_status(corr_calls, warn_limit)
+        status = _corruption_status(corr_calls, warn_limit)
         _evaluate(
             self.DOMAIN,
             "Call Site Argument / Target AST Corruption (`Call` / `ExprCall`)",
@@ -520,7 +535,7 @@ class TestDomain3AstAndControlFlowIntegrity:
         row = rows[0] if rows else {}
         corr_returns = int(row.get("returnErrorExprs", 0))
         warn_limit = int(test_config.get("ast_corruption_warn_limit", 0))
-        status = self._corruption_status(corr_returns, warn_limit)
+        status = _corruption_status(corr_returns, warn_limit)
         _evaluate(
             self.DOMAIN,
             "Return Statement AST Corruption (`ReturnStmt` expressions)",
@@ -781,27 +796,11 @@ class TestDomain6StructLayoutAndBtfIntegrity:
 
     DOMAIN = "6. Kernel Struct Layout & BTF Type Integrity"
 
-    @staticmethod
-    def _extract_cql_sizes(
-        codeql_query_results: Dict[str, List[Dict[str, str]]],
-    ) -> Dict[str, int]:
-        """Extract dictionary mapping struct_name to max byte size in CodeQL."""
-        cql_sizes: Dict[str, int] = {}
-        for row in codeql_query_results.get("btf_struct_sizes", []):
-            name = row.get("struct_name", "")
-            try:
-                size = int(row.get("codeql_size", 0))
-            except ValueError:
-                size = 0
-            if name and size > 0:
-                cql_sizes[name] = max(cql_sizes.get(name, 0), size)
-        return cql_sizes
-
     def test_6_1_extracted_named_kernel_struct_count(
         self, codeql_query_results: Dict[str, List[Dict[str, str]]]
     ) -> None:
         """Verify CodeQL extracted at least 5,000 named kernel structs."""
-        cql_sizes = self._extract_cql_sizes(codeql_query_results)
+        cql_sizes = _extract_cql_sizes(codeql_query_results)
         struct_cnt = len(cql_sizes)
         status = (
             "PASS"
@@ -824,7 +823,7 @@ class TestDomain6StructLayoutAndBtfIntegrity:
         self, codeql_query_results: Dict[str, List[Dict[str, str]]]
     ) -> None:
         """Verify LP64 core struct sizes satisfy exact and minimum bounds."""
-        cql_sizes = self._extract_cql_sizes(codeql_query_results)
+        cql_sizes = _extract_cql_sizes(codeql_query_results)
 
         exact_invariants = {
             "list_head": 16,
@@ -887,7 +886,7 @@ class TestDomain6StructLayoutAndBtfIntegrity:
         btf_ground_truth: Tuple[Optional[Dict[str, int]], str],
     ) -> None:
         """Cross-validate CodeQL struct sizes against BTF ground truth."""
-        cql_sizes = self._extract_cql_sizes(codeql_query_results)
+        cql_sizes = _extract_cql_sizes(codeql_query_results)
         btf_sizes, btf_src = btf_ground_truth
 
         if btf_sizes:
